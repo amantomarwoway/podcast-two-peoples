@@ -45,15 +45,79 @@ jobs:
         run: |
           pip install -r requirements.txt
 
+      - name: Verify PyTorch and Transformers compatibility
+        run: |
+          python - <<'PY'
+          import torch
+          import transformers
+          from transformers import AlbertModel
+
+          print(f"PyTorch: {torch.__version__}")
+          print(f"Transformers: {transformers.__version__}")
+
+          assert torch.__version__.startswith("2.5.1")
+          assert transformers.__version__ == "4.56.2"
+
+          print("Compatibility check passed.")
+          PY
+
       - name: Download Wav2Lip source
         run: |
           git clone --depth 1 \
             https://github.com/Rudrabha/Wav2Lip.git Wav2Lip
 
+      - name: Patch Wav2Lip for current Librosa API
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          audio_file = Path("Wav2Lip/audio.py")
+          source = audio_file.read_text(encoding="utf-8")
+
+          old = "return librosa.filters.mel(hp.sample_rate, hp.n_fft, n_mels=hp.num_mels,"
+          new = "return librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft, n_mels=hp.num_mels,"
+
+          if new in source:
+              print("Compatibility patch already present.")
+          elif old in source:
+              audio_file.write_text(
+                  source.replace(old, new, 1),
+                  encoding="utf-8"
+              )
+              print("Wav2Lip Librosa API patched.")
+          else:
+              raise SystemExit(
+                  "Expected Wav2Lip mel-filter code not found."
+              )
+          PY
+
       - name: Install Wav2Lip dependencies
         run: |
           pip install gdown
           pip install -r Wav2Lip/requirements.txt || true
+          pip install librosa==0.10.2.post1
+
+      - name: Verify Wav2Lip audio compatibility
+        run: |
+          python - <<'PY'
+          import librosa
+          import numpy as np
+          import sys
+
+          sys.path.insert(0, "Wav2Lip")
+          import audio
+
+          test_signal = np.zeros(16000, dtype=np.float32)
+          mel = audio.melspectrogram(test_signal)
+
+          assert mel.ndim == 2
+          assert mel.shape[0] == 80, mel.shape
+
+          print(
+              f"Librosa {librosa.__version__}: "
+              f"Wav2Lip mel test passed: {mel.shape}"
+          )
+          PY
 
       - name: Download Wav2Lip checkpoint
         run: |
@@ -109,6 +173,7 @@ jobs:
             git config user.email \
               "41898282+github-actions[bot]@users.noreply.github.com"
             git add "$FILE"
+
             if ! git diff --cached --quiet; then
               git commit -m "chore: build final podcast [skip ci]"
               git push
