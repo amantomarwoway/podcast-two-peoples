@@ -1,13 +1,16 @@
 
 #!/usr/bin/env python3
+"""Two-speaker podcast renderer with content-addressed Kokoro and Wav2Lip caches."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -16,7 +19,9 @@ from kokoro import KPipeline
 ROOT = Path(__file__).resolve().parents[1]
 INPUT = ROOT / "input"
 TEMP = ROOT / "temp"
-AUDIO = TEMP / "audio"
+CACHE = TEMP / "cache"
+AUDIO_CACHE = CACHE / "audio"
+LIPSYNC_CACHE = CACHE / "lipsync"
 SEGMENTS = TEMP / "segments"
 OUTPUT = ROOT / "output"
 FINAL = OUTPUT / "final_podcast.mp4"
@@ -31,11 +36,11 @@ WAV2LIP_FACE_MODEL = (
     WAV2LIP_DIR / "face_detection" / "detection" / "sfd" / "s3fd.pth"
 )
 
-FPS = 25
-WIDTH = 1280
-HEIGHT = 720
-SAMPLE_RATE = 24000
+FPS, WIDTH, HEIGHT, SAMPLE_RATE = 25, 1280, 720, 24000
 TRANSITION = 0.35
+CACHE_VERSION = "podcast-content-cache-v3"
+KOKORO_MODEL = "hexgrad/Kokoro-82M"
+WAV2LIP_MODEL = "wav2lip_gan"
 
 VOICES = {
     "rohan": {"voice": "hm_psi", "speed": 0.93},
@@ -43,96 +48,238 @@ VOICES = {
 }
 
 PIPELINE = None
+_HASH_CACHE: dict[str, str] = {}
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
 
 
 def run(command: list[str], label: str) -> None:
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-    )
+    log(f"[{label}] running")
+    result = subprocess.run(command, capture_output=True, text=True)
+
     if result.returncode:
         raise RuntimeError(
-            f"{label} failed:\n{result.stderr[-7000:]}"
+            f"{label} failed (exit {result.returncode}):\n"
+            f"STDOUT:\n{result.stdout[-5000:]}\n"
+            f"STDERR:\n{result.stderr[-7000:]}"
         )
 
 
-def duration(path: Path) -> float:
+def file_sha256(path: Path) -> str:
+    key = str(path.resolve())
+
+    if key not in _HASH_CACHE:
+        digest = hashlib.sha256()
+
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+
+        _HASH_CACHE[key] = digest.hexdigest()
+
+    return _HASH_CACHE[key]
+
+
+def signature(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def probe(path: Path) -> dict[str, Any]:
     result = subprocess.run(
         [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration,size",
+            "-show_entries", "stream=codec_type,width,height",
+            "-of", "json",
             str(path),
         ],
         capture_output=True,
         text=True,
     )
-    if result.returncode:
-        raise RuntimeError(result.stderr)
 
-    value = float(result.stdout.strip())
+    if result.returncode:
+        raise RuntimeError(
+            f"ffprobe failed for {path}: {result.stderr[-3000:]}"
+        )
+
+    return json.loads(result.stdout)
+
+
+def duration(path: Path) -> float:
+    data = probe(path)
+    value = float(data.get("format", {}).get("duration", 0) or 0)
+
     if value <= 0:
-        raise RuntimeError(f"Invalid duration: {path}")
+        raise RuntimeError(f"Invalid media duration: {path}")
+
     return value
 
 
-def validate_inputs() -> None:
-    for path in (ROHAN_VIDEO, TARUN_VIDEO, SCRIPT):
-        if not path.is_file() or path.stat().st_size == 0:
-            raise FileNotFoundError(f"Required input missing: {path}")
+def valid_media(
+    path: Path,
+    require_video: bool = False,
+    require_audio: bool = False,
+    expected_duration: float | None = None,
+) -> bool:
+    if not path.is_file() or path.stat().st_size < 128:
+        return False
 
-    for path in (WAV2LIP_CHECKPOINT, WAV2LIP_FACE_MODEL):
-        if not path.is_file():
+    try:
+        data = probe(path)
+        streams = data.get("streams", [])
+        types = {stream.get("codec_type") for stream in streams}
+
+        if require_video and "video" not in types:
+            return False
+
+        if require_audio and "audio" not in types:
+            return False
+
+        actual = float(data.get("format", {}).get("duration", 0) or 0)
+
+        if actual <= 0:
+            return False
+
+        if (
+            expected_duration is not None
+            and actual < expected_duration - 0.75
+        ):
+            return False
+
+        return True
+
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        json.JSONDecodeError,
+        RuntimeError,
+    ):
+        return False
+
+
+def cache_sidecar(path: Path) -> Path:
+    return path.with_suffix(path.suffix + ".json")
+
+
+def cache_hit(
+    path: Path,
+    sig: str,
+    *,
+    require_video: bool = False,
+    require_audio: bool = False,
+    expected_duration: float | None = None,
+) -> bool:
+    meta_path = cache_sidecar(path)
+
+    if not path.is_file() or not meta_path.is_file():
+        return False
+
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        return (
+            meta.get("signature") == sig
+            and meta.get("sha256") == file_sha256(path)
+            and valid_media(
+                path,
+                require_video,
+                require_audio,
+                expected_duration,
+            )
+        )
+
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        json.JSONDecodeError,
+    ):
+        return False
+
+
+def write_cache_metadata(path: Path, sig: str) -> None:
+    meta_path = cache_sidecar(path)
+    temp_meta = meta_path.with_suffix(meta_path.suffix + ".tmp")
+
+    temp_meta.write_text(
+        json.dumps(
+            {
+                "version": CACHE_VERSION,
+                "signature": sig,
+                "sha256": file_sha256(path),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    temp_meta.replace(meta_path)
+
+
+def validate_inputs() -> None:
+    required = (
+        ROHAN_VIDEO,
+        TARUN_VIDEO,
+        SCRIPT,
+        WAV2LIP_CHECKPOINT,
+        WAV2LIP_FACE_MODEL,
+    )
+
+    for path in required:
+        if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError(
-                f"Wav2Lip model missing: {path}"
+                f"Required file missing or empty: {path}"
             )
 
     for path in (ROHAN_VIDEO, TARUN_VIDEO):
         run(
             [
-                "ffprobe", "-v", "error",
+                "ffprobe",
+                "-v", "error",
                 "-select_streams", "v:0",
                 "-show_entries", "stream=width,height",
-                "-of", "json", str(path),
+                "-of", "json",
+                str(path),
             ],
-            f"Video validation: {path.name}",
+            f"Validate {path.name}",
         )
 
 
 def parse_script() -> list[dict[str, str]]:
-    text = SCRIPT.read_text(encoding="utf-8-sig")
-    turns = []
-    current_speaker = None
-    current_lines = []
+    source = SCRIPT.read_text(encoding="utf-8-sig")
+    turns: list[dict[str, str]] = []
 
-    def flush():
-        body = " ".join(" ".join(current_lines).split()).strip()
+    speaker: str | None = None
+    lines: list[str] = []
 
-        if current_speaker and body:
+    def flush() -> None:
+        body = " ".join(" ".join(lines).split()).strip()
+
+        if speaker and body:
             turns.append({
-                "speaker": current_speaker,
+                "speaker": speaker,
                 "text": body,
             })
 
-        current_lines.clear()
+        lines.clear()
 
-    # Supports English/Hindi labels and optional line numbering.
-    # Examples:
-    # Rohan:
-    # Tarun:
-    # रोहन:
-    # तरुण:
-    # 1. रोहन:
-    # 2. Rohan:
-    # ३. तरुण:
     pattern = re.compile(
         r"^\s*(?:(?:\d+|[०-९]+)\s*[.)-]\s*)?"
         r"(Rohan|रोहन|Tarun|तरुण)\s*:\s*(.*?)\s*$",
         re.IGNORECASE,
     )
 
-    for raw in text.replace("\r\n", "\n").splitlines():
+    for raw in source.replace("\r\n", "\n").splitlines():
         line = raw.strip()
 
         if not line:
@@ -142,55 +289,72 @@ def parse_script() -> list[dict[str, str]]:
 
         if match:
             flush()
+            label = match.group(1).lower()
 
-            speaker_label = match.group(1).strip().lower()
+            speaker = (
+                "rohan"
+                if label in ("rohan", "रोहन")
+                else "tarun"
+            )
 
-            if speaker_label in ("rohan", "रोहन"):
-                current_speaker = "rohan"
-            else:
-                current_speaker = "tarun"
+            if match.group(2).strip():
+                lines.append(match.group(2).strip())
 
-            dialogue = match.group(2).strip()
-
-            if dialogue:
-                current_lines.append(dialogue)
-
-        elif current_speaker:
-            # Continue the previous speaker's dialogue.
-            current_lines.append(line)
+        elif speaker:
+            lines.append(line)
 
         else:
             raise ValueError(
-                f"Script line must start with a valid speaker label "
-                f"(Rohan:/रोहन:/Tarun:/तरुण:): {line}"
+                f"Dialogue line has no valid speaker label: {line}"
             )
 
     flush()
 
     if not turns:
-        raise ValueError("No dialogue turns found.")
+        raise ValueError("No dialogue turns found in speech file.")
 
-    if not any(t["speaker"] == "rohan" for t in turns):
-        raise ValueError("Script has no Rohan dialogue.")
-
-    if not any(t["speaker"] == "tarun" for t in turns):
-        raise ValueError("Script has no Tarun dialogue.")
+    for required in ("rohan", "tarun"):
+        if not any(turn["speaker"] == required for turn in turns):
+            raise ValueError(
+                f"Script has no {required.title()} dialogue."
+            )
 
     return turns
 
 
 def get_kokoro():
     global PIPELINE
+
     if PIPELINE is None:
         PIPELINE = KPipeline(
             lang_code="h",
-            repo_id="hexgrad/Kokoro-82M",
+            repo_id=KOKORO_MODEL,
             device="cpu",
         )
+
     return PIPELINE
 
 
-def make_speech(text: str, speaker: str, target: Path) -> None:
+def tts_signature(text: str, speaker: str) -> str:
+    voice = VOICES[speaker]
+
+    return signature({
+        "cache_version": CACHE_VERSION,
+        "kind": "kokoro-tts",
+        "text": " ".join(text.split()),
+        "speaker": speaker,
+        "voice": voice["voice"],
+        "speed": voice["speed"],
+        "model": KOKORO_MODEL,
+        "sample_rate": SAMPLE_RATE,
+    })
+
+
+def synthesize_speech(
+    text: str,
+    speaker: str,
+    target: Path,
+) -> None:
     config = VOICES[speaker]
     chunks = []
 
@@ -200,6 +364,7 @@ def make_speech(text: str, speaker: str, target: Path) -> None:
         speed=config["speed"],
     ):
         audio = getattr(result, "audio", None)
+
         if audio is None:
             try:
                 audio = result[2]
@@ -210,6 +375,7 @@ def make_speech(text: str, speaker: str, target: Path) -> None:
             audio = audio.detach().cpu().numpy()
 
         chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
+
         if chunk.size:
             chunks.append(chunk)
 
@@ -221,38 +387,124 @@ def make_speech(text: str, speaker: str, target: Path) -> None:
     combined = np.concatenate(chunks)
 
     if not np.all(np.isfinite(combined)):
-        raise RuntimeError("Kokoro produced invalid audio samples.")
+        raise RuntimeError("Kokoro generated invalid audio samples.")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    temp_path = target.with_name(target.stem + ".tmp.wav")
 
     sf.write(
-        str(target),
+        str(temp_path),
         combined,
         SAMPLE_RATE,
         subtype="PCM_16",
     )
 
+    if not valid_media(temp_path, require_audio=True):
+        temp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Generated TTS audio failed validation: {target}"
+        )
 
-def make_lipsync(
-    speaker: str,
-    audio_path: Path,
-    output_path: Path,
-) -> None:
+    temp_path.replace(target)
+
+
+def get_speech(text: str, speaker: str) -> Path:
+    sig = tts_signature(text, speaker)
+    target = AUDIO_CACHE / f"{sig}.wav"
+
+    if cache_hit(target, sig, require_audio=True):
+        log(
+            f"[tts-cache] HIT speaker={speaker} "
+            f"key={sig[:12]}"
+        )
+        return target
+
+    log(
+        f"[tts-cache] MISS speaker={speaker}; "
+        "generating Kokoro speech"
+    )
+
+    target.unlink(missing_ok=True)
+    cache_sidecar(target).unlink(missing_ok=True)
+
+    synthesize_speech(text, speaker, target)
+    write_cache_metadata(target, sig)
+
+    return target
+
+
+def lipsync_signature(speaker: str, audio_path: Path) -> str:
     source_video = (
         ROHAN_VIDEO if speaker == "rohan" else TARUN_VIDEO
     )
 
-    # Loop the speaker's source clip so it covers the full dialogue turn.
-    looped = TEMP / f"{speaker}_loop.mp4"
+    return signature({
+        "cache_version": CACHE_VERSION,
+        "kind": "wav2lip",
+        "audio_sha256": file_sha256(audio_path),
+        "speaker": speaker,
+        "speaker_clip_sha256": file_sha256(source_video),
+        "checkpoint_sha256": file_sha256(WAV2LIP_CHECKPOINT),
+        "face_detector_sha256": file_sha256(WAV2LIP_FACE_MODEL),
+        "model": WAV2LIP_MODEL,
+        "fps": FPS,
+        "width": WIDTH,
+        "height": HEIGHT,
+        "pads": [0, 20, 0, 0],
+        "nosmooth": True,
+    })
+
+
+def make_lipsync(speaker: str, audio_path: Path) -> Path:
+    source_video = (
+        ROHAN_VIDEO if speaker == "rohan" else TARUN_VIDEO
+    )
+
+    sig = lipsync_signature(speaker, audio_path)
+    output_path = LIPSYNC_CACHE / f"{sig}.mp4"
+    expected = duration(audio_path)
+
+    if cache_hit(
+        output_path,
+        sig,
+        require_video=True,
+        require_audio=True,
+        expected_duration=expected,
+    ):
+        log(
+            f"[lipsync-cache] HIT speaker={speaker} "
+            f"key={sig[:12]}"
+        )
+        return output_path
+
+    log(
+        f"[lipsync-cache] MISS speaker={speaker}; "
+        "running Wav2Lip"
+    )
+
+    LIPSYNC_CACHE.mkdir(parents=True, exist_ok=True)
+
+    looped = TEMP / f"{speaker}_loop_{sig[:12]}.mp4"
+    temporary_output = LIPSYNC_CACHE / f"{sig}.building.mp4"
+
+    temporary_output.unlink(missing_ok=True)
+    looped.unlink(missing_ok=True)
 
     run(
         [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
             "-stream_loop", "-1",
             "-i", str(source_video),
-            "-t", f"{duration(audio_path):.4f}",
+            "-t", f"{expected:.4f}",
             "-an",
             "-vf",
             (
-                f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+                f"scale={WIDTH}:{HEIGHT}:"
+                "force_original_aspect_ratio=decrease,"
                 f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
                 f"fps={FPS},setsar=1"
             ),
@@ -262,47 +514,73 @@ def make_lipsync(
             "-pix_fmt", "yuv420p",
             str(looped),
         ],
-        f"Preparing {speaker} clip",
+        f"Prepare {speaker} source clip",
     )
 
-    run(
-        [
-            sys.executable,
-            str(WAV2LIP_DIR / "inference.py"),
-            "--checkpoint_path", str(WAV2LIP_CHECKPOINT),
-            "--face", str(looped),
-            "--audio", str(audio_path),
-            "--outfile", str(output_path),
-            "--pads", "0", "20", "0", "0",
-            "--nosmooth",
-        ],
-        f"Wav2Lip {speaker}",
-    )
+    try:
+        run(
+            [
+                sys.executable,
+                str(WAV2LIP_DIR / "inference.py"),
+                "--checkpoint_path", str(WAV2LIP_CHECKPOINT),
+                "--face", str(looped),
+                "--audio", str(audio_path),
+                "--outfile", str(temporary_output),
+                "--pads", "0", "20", "0", "0",
+                "--nosmooth",
+            ],
+            f"Wav2Lip {speaker}",
+        )
 
-    if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise RuntimeError(f"Wav2Lip output missing: {output_path}")
+        if not valid_media(
+            temporary_output,
+            require_video=True,
+            require_audio=True,
+            expected_duration=expected,
+        ):
+            raise RuntimeError(
+                "Wav2Lip output failed media/duration validation: "
+                f"{temporary_output}"
+            )
+
+        temporary_output.replace(output_path)
+        write_cache_metadata(output_path, sig)
+
+    finally:
+        looped.unlink(missing_ok=True)
+        temporary_output.unlink(missing_ok=True)
+
+    return output_path
 
 
-def add_zoom_effect(source: Path, target: Path, index: int) -> None:
-    # Alternate subtle zoom-in and zoom-out across dialogue turns.
+def add_zoom_effect(
+    source: Path,
+    target: Path,
+    index: int,
+) -> None:
     if index % 2 == 0:
         zoom = (
-            "zoompan=z='min(zoom+0.0008,1.08)':"
-            "d=1:x='iw/2-(iw/zoom/2)':"
+            "zoompan=z='min(zoom+0.0008,1.08)':d=1:"
+            "x='iw/2-(iw/zoom/2)':"
             "y='ih/2-(ih/zoom/2)':"
             f"s={WIDTH}x{HEIGHT}:fps={FPS}"
         )
     else:
         zoom = (
-            "zoompan=z='if(eq(on,1),1.08,max(zoom-0.0008,1.0))':"
-            "d=1:x='iw/2-(iw/zoom/2)':"
+            "zoompan=z='if(eq(on,1),1.08,max(zoom-0.0008,1.0))':d=1:"
+            "x='iw/2-(iw/zoom/2)':"
             "y='ih/2-(ih/zoom/2)':"
             f"s={WIDTH}x{HEIGHT}:fps={FPS}"
         )
 
+    target.parent.mkdir(parents=True, exist_ok=True)
+
     run(
         [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
             "-i", str(source),
             "-vf", zoom,
             "-af", "aresample=44100",
@@ -320,6 +598,15 @@ def add_zoom_effect(source: Path, target: Path, index: int) -> None:
         "Zoom effect",
     )
 
+    if not valid_media(
+        target,
+        require_video=True,
+        require_audio=True,
+    ):
+        raise RuntimeError(
+            f"Zoom render failed validation: {target}"
+        )
+
 
 def assemble_video(clips: list[Path]) -> None:
     if not clips:
@@ -332,11 +619,13 @@ def assemble_video(clips: list[Path]) -> None:
     lengths = [duration(path) for path in clips]
     transition = min(TRANSITION, min(lengths) / 3)
 
-    inputs = []
+    inputs: list[str] = []
+
     for path in clips:
         inputs.extend(["-i", str(path)])
 
     filters = []
+
     for i in range(len(clips)):
         filters.append(
             f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS[v{i}]"
@@ -345,100 +634,119 @@ def assemble_video(clips: list[Path]) -> None:
             f"[{i}:a]aresample=44100,asetpts=PTS-STARTPTS[a{i}]"
         )
 
-    current_v = "v0"
-    current_a = "a0"
+    current_v, current_a = "v0", "a0"
     elapsed = lengths[0]
 
     for i in range(1, len(clips)):
         offset = max(0.0, elapsed - transition)
-        next_v = f"vx{i}"
-        next_a = f"ax{i}"
+        next_v, next_a = f"vx{i}", f"ax{i}"
 
         filters.append(
             f"[{current_v}][v{i}]"
             f"xfade=transition=fade:duration={transition}:"
             f"offset={offset:.4f}[{next_v}]"
         )
+
         filters.append(
             f"[{current_a}][a{i}]"
             f"acrossfade=d={transition}:c1=tri:c2=tri[{next_a}]"
         )
 
-        current_v = next_v
-        current_a = next_a
+        current_v, current_a = next_v, next_a
         elapsed += lengths[i] - transition
-
-    command = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        *inputs,
-        "-filter_complex", ";".join(filters),
-        "-map", f"[{current_v}]",
-        "-map", f"[{current_a}]",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "19",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ar", "44100",
-        "-ac", "2",
-        "-movflags", "+faststart",
-        str(FINAL),
-    ]
-
-    run(command, "Final video assembly")
-
-
-def validate_output() -> None:
-    if not FINAL.is_file() or FINAL.stat().st_size == 0:
-        raise RuntimeError("Final podcast video was not created.")
 
     run(
         [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration,size",
-            "-show_entries", "stream=codec_type,width,height",
-            "-of", "json", str(FINAL),
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            *inputs,
+            "-filter_complex", ";".join(filters),
+            "-map", f"[{current_v}]",
+            "-map", f"[{current_a}]",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "19",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            str(FINAL),
         ],
-        "Final output validation",
+        "Final video assembly",
     )
 
-    print(
+
+def validate_output() -> None:
+    if not valid_media(
+        FINAL,
+        require_video=True,
+        require_audio=True,
+    ):
+        raise RuntimeError(
+            "Final podcast video is missing or invalid."
+        )
+
+    log(
         f"[done] {FINAL} | "
         f"{FINAL.stat().st_size / 1024 / 1024:.2f} MB"
     )
 
 
 def main() -> None:
-    for folder in (TEMP, AUDIO, SEGMENTS, OUTPUT):
+    for folder in (
+        TEMP,
+        CACHE,
+        AUDIO_CACHE,
+        LIPSYNC_CACHE,
+        SEGMENTS,
+        OUTPUT,
+    ):
         folder.mkdir(parents=True, exist_ok=True)
+
+    # Keep output directory limited to the final MP4.
+    for old in OUTPUT.iterdir():
+        if old == FINAL:
+            continue
+
+        if old.is_file() or old.is_symlink():
+            old.unlink(missing_ok=True)
+        elif old.is_dir():
+            shutil.rmtree(old)
 
     validate_inputs()
     turns = parse_script()
 
-    # Remove only generated temporary files from the previous run.
-    for folder in (AUDIO, SEGMENTS):
-        for old in folder.iterdir():
-            if old.is_file():
-                old.unlink()
+    log(f"[script] {len(turns)} dialogue turns parsed")
 
-    rendered = []
+    # Reusable content-addressed caches are preserved.
+    for old in SEGMENTS.glob("*.mp4"):
+        old.unlink(missing_ok=True)
+
+    rendered: list[Path] = []
 
     for index, turn in enumerate(turns):
         speaker = turn["speaker"]
-        print(
+        dialogue = turn["text"]
+
+        log(
             f"[turn {index + 1}/{len(turns)}] "
-            f"{speaker}: {turn['text'][:90]}",
-            flush=True,
+            f"{speaker}: {dialogue[:90]}"
         )
 
-        audio_path = AUDIO / f"turn_{index:04d}.wav"
-        lipsync_path = SEGMENTS / f"lipsync_{index:04d}.mp4"
+        audio_path = get_speech(dialogue, speaker)
+        lipsync_path = make_lipsync(speaker, audio_path)
+
         zoom_path = SEGMENTS / f"zoom_{index:04d}.mp4"
 
-        make_speech(turn["text"], speaker, audio_path)
-        make_lipsync(speaker, audio_path, lipsync_path)
-        add_zoom_effect(lipsync_path, zoom_path, index)
+        add_zoom_effect(
+            lipsync_path,
+            zoom_path,
+            index,
+        )
 
         rendered.append(zoom_path)
 
@@ -450,5 +758,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        print(f"[FATAL] {error}", file=sys.stderr, flush=True)
+        log(f"[FATAL] {error}")
         raise
