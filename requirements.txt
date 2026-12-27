@@ -5,6 +5,10 @@ numpy==1.26.4
 soundfile==0.12.1
 torch==2.5.1
 torchaudio==2.5.1
+
+# Compatible with the existing PyTorch 2.5.1 CPU installation.
+transformers==4.56.2
+
 opencv-python-headless==4.10.0.84
 librosa==0.10.2.post1
 numba==0.60.0
