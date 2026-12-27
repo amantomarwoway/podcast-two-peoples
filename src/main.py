@@ -1,10 +1,14 @@
+**File: `src/main.py` — Complete replacement**
 
+```python
 #!/usr/bin/env python3
-"""Two-speaker podcast renderer with content-addressed Kokoro and Wav2Lip caches."""
+"""Two-speaker podcast renderer with phased TTS, lip-sync and zoom processing."""
+
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -16,29 +20,46 @@ import numpy as np
 import soundfile as sf
 from kokoro import KPipeline
 
+
 ROOT = Path(__file__).resolve().parents[1]
 INPUT = ROOT / "input"
 TEMP = ROOT / "temp"
 CACHE = TEMP / "cache"
+
 AUDIO_CACHE = CACHE / "audio"
 LIPSYNC_CACHE = CACHE / "lipsync"
+
 SEGMENTS = TEMP / "segments"
+ZOOM_SEGMENTS = TEMP / "zoom_segments"
+
 OUTPUT = ROOT / "output"
 FINAL = OUTPUT / "final_podcast.mp4"
+BASE_VIDEO = TEMP / "podcast_before_zoom.mp4"
+CONCAT_LIST = TEMP / "zoom_concat.txt"
 
 ROHAN_VIDEO = INPUT / "rohan_clip.mp4"
 TARUN_VIDEO = INPUT / "tarun_clip.mp4"
 SCRIPT = INPUT / "rohan_tarun_speech.txt"
 
 WAV2LIP_DIR = ROOT / "Wav2Lip"
-WAV2LIP_CHECKPOINT = WAV2LIP_DIR / "checkpoints" / "wav2lip_gan.pth"
+WAV2LIP_CHECKPOINT = (
+    WAV2LIP_DIR / "checkpoints" / "wav2lip_gan.pth"
+)
 WAV2LIP_FACE_MODEL = (
     WAV2LIP_DIR / "face_detection" / "detection" / "sfd" / "s3fd.pth"
 )
 
-FPS, WIDTH, HEIGHT, SAMPLE_RATE = 25, 1280, 720, 24000
+FPS = 25
+WIDTH = 1280
+HEIGHT = 720
+SAMPLE_RATE = 24000
+
 TRANSITION = 0.35
-CACHE_VERSION = "podcast-content-cache-v3"
+ZOOM_INTERVAL = 60.0
+ZOOM_AMOUNT = 1.08
+ZOOM_SPEED = 0.00002
+
+CACHE_VERSION = "podcast-phased-cache-v4"
 KOKORO_MODEL = "hexgrad/Kokoro-82M"
 WAV2LIP_MODEL = "wav2lip_gan"
 
@@ -57,7 +78,12 @@ def log(message: str) -> None:
 
 def run(command: list[str], label: str) -> None:
     log(f"[{label}] running")
-    result = subprocess.run(command, capture_output=True, text=True)
+
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+    )
 
     if result.returncode:
         raise RuntimeError(
@@ -74,7 +100,10 @@ def file_sha256(path: Path) -> str:
         digest = hashlib.sha256()
 
         with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            for chunk in iter(
+                lambda: handle.read(1024 * 1024),
+                b"",
+            ):
                 digest.update(chunk)
 
         _HASH_CACHE[key] = digest.hexdigest()
@@ -89,7 +118,10 @@ def signature(payload: dict[str, Any]) -> str:
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    return hashlib.sha256(
+        encoded.encode("utf-8")
+    ).hexdigest()
 
 
 def probe(path: Path) -> dict[str, Any]:
@@ -116,7 +148,9 @@ def probe(path: Path) -> dict[str, Any]:
 
 def duration(path: Path) -> float:
     data = probe(path)
-    value = float(data.get("format", {}).get("duration", 0) or 0)
+    value = float(
+        data.get("format", {}).get("duration", 0) or 0
+    )
 
     if value <= 0:
         raise RuntimeError(f"Invalid media duration: {path}")
@@ -136,7 +170,10 @@ def valid_media(
     try:
         data = probe(path)
         streams = data.get("streams", [])
-        types = {stream.get("codec_type") for stream in streams}
+        types = {
+            stream.get("codec_type")
+            for stream in streams
+        }
 
         if require_video and "video" not in types:
             return False
@@ -144,7 +181,9 @@ def valid_media(
         if require_audio and "audio" not in types:
             return False
 
-        actual = float(data.get("format", {}).get("duration", 0) or 0)
+        actual = float(
+            data.get("format", {}).get("duration", 0) or 0
+        )
 
         if actual <= 0:
             return False
@@ -185,7 +224,9 @@ def cache_hit(
         return False
 
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(
+            meta_path.read_text(encoding="utf-8")
+        )
 
         return (
             meta.get("signature") == sig
@@ -209,7 +250,9 @@ def cache_hit(
 
 def write_cache_metadata(path: Path, sig: str) -> None:
     meta_path = cache_sidecar(path)
-    temp_meta = meta_path.with_suffix(meta_path.suffix + ".tmp")
+    temp_meta = meta_path.with_suffix(
+        meta_path.suffix + ".tmp"
+    )
 
     temp_meta.write_text(
         json.dumps(
@@ -289,6 +332,7 @@ def parse_script() -> list[dict[str, str]]:
 
         if match:
             flush()
+
             label = match.group(1).lower()
 
             speaker = (
@@ -314,7 +358,10 @@ def parse_script() -> list[dict[str, str]]:
         raise ValueError("No dialogue turns found in speech file.")
 
     for required in ("rohan", "tarun"):
-        if not any(turn["speaker"] == required for turn in turns):
+        if not any(
+            turn["speaker"] == required
+            for turn in turns
+        ):
             raise ValueError(
                 f"Script has no {required.title()} dialogue."
             )
@@ -334,6 +381,10 @@ def get_kokoro():
 
     return PIPELINE
 
+
+# ============================================================
+# PHASE 1: GENERATE ALL DIALOGUE AUDIO
+# ============================================================
 
 def tts_signature(text: str, speaker: str) -> str:
     voice = VOICES[speaker]
@@ -374,7 +425,10 @@ def synthesize_speech(
         if hasattr(audio, "detach"):
             audio = audio.detach().cpu().numpy()
 
-        chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
+        chunk = np.asarray(
+            audio,
+            dtype=np.float32,
+        ).reshape(-1)
 
         if chunk.size:
             chunks.append(chunk)
@@ -387,11 +441,15 @@ def synthesize_speech(
     combined = np.concatenate(chunks)
 
     if not np.all(np.isfinite(combined)):
-        raise RuntimeError("Kokoro generated invalid audio samples.")
+        raise RuntimeError(
+            "Kokoro generated invalid audio samples."
+        )
 
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    temp_path = target.with_name(target.stem + ".tmp.wav")
+    temp_path = target.with_name(
+        target.stem + ".tmp.wav"
+    )
 
     sf.write(
         str(temp_path),
@@ -434,9 +492,51 @@ def get_speech(text: str, speaker: str) -> Path:
     return target
 
 
-def lipsync_signature(speaker: str, audio_path: Path) -> str:
+def generate_all_audio(
+    turns: list[dict[str, str]],
+) -> list[Path]:
+    log("")
+    log("=" * 60)
+    log("PHASE 1/3: GENERATING ALL DIALOGUE AUDIO")
+    log("=" * 60)
+
+    audio_files: list[Path] = []
+
+    for index, turn in enumerate(turns):
+        speaker = turn["speaker"]
+
+        log(
+            f"[TTS {index + 1}/{len(turns)}] "
+            f"{speaker}: {turn['text'][:90]}"
+        )
+
+        audio_path = get_speech(
+            turn["text"],
+            speaker,
+        )
+
+        audio_files.append(audio_path)
+
+    log(
+        f"[PHASE 1 COMPLETE] "
+        f"{len(audio_files)} dialogue audio files ready."
+    )
+
+    return audio_files
+
+
+# ============================================================
+# PHASE 2: GENERATE ALL LIP-SYNC VIDEOS
+# ============================================================
+
+def lipsync_signature(
+    speaker: str,
+    audio_path: Path,
+) -> str:
     source_video = (
-        ROHAN_VIDEO if speaker == "rohan" else TARUN_VIDEO
+        ROHAN_VIDEO
+        if speaker == "rohan"
+        else TARUN_VIDEO
     )
 
     return signature({
@@ -456,12 +556,21 @@ def lipsync_signature(speaker: str, audio_path: Path) -> str:
     })
 
 
-def make_lipsync(speaker: str, audio_path: Path) -> Path:
+def make_lipsync(
+    speaker: str,
+    audio_path: Path,
+) -> Path:
     source_video = (
-        ROHAN_VIDEO if speaker == "rohan" else TARUN_VIDEO
+        ROHAN_VIDEO
+        if speaker == "rohan"
+        else TARUN_VIDEO
     )
 
-    sig = lipsync_signature(speaker, audio_path)
+    sig = lipsync_signature(
+        speaker,
+        audio_path,
+    )
+
     output_path = LIPSYNC_CACHE / f"{sig}.mp4"
     expected = duration(audio_path)
 
@@ -483,10 +592,16 @@ def make_lipsync(speaker: str, audio_path: Path) -> Path:
         "running Wav2Lip"
     )
 
-    LIPSYNC_CACHE.mkdir(parents=True, exist_ok=True)
+    LIPSYNC_CACHE.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     looped = TEMP / f"{speaker}_loop_{sig[:12]}.mp4"
-    temporary_output = LIPSYNC_CACHE / f"{sig}.building.mp4"
+
+    temporary_output = (
+        LIPSYNC_CACHE / f"{sig}.building.mp4"
+    )
 
     temporary_output.unlink(missing_ok=True)
     looped.unlink(missing_ok=True)
@@ -522,10 +637,14 @@ def make_lipsync(speaker: str, audio_path: Path) -> Path:
             [
                 sys.executable,
                 str(WAV2LIP_DIR / "inference.py"),
-                "--checkpoint_path", str(WAV2LIP_CHECKPOINT),
-                "--face", str(looped),
-                "--audio", str(audio_path),
-                "--outfile", str(temporary_output),
+                "--checkpoint_path",
+                str(WAV2LIP_CHECKPOINT),
+                "--face",
+                str(looped),
+                "--audio",
+                str(audio_path),
+                "--outfile",
+                str(temporary_output),
                 "--pads", "0", "20", "0", "0",
                 "--nosmooth",
             ],
@@ -553,27 +672,192 @@ def make_lipsync(speaker: str, audio_path: Path) -> Path:
     return output_path
 
 
+def generate_all_lipsync(
+    turns: list[dict[str, str]],
+    audio_files: list[Path],
+) -> list[Path]:
+    log("")
+    log("=" * 60)
+    log("PHASE 2/3: GENERATING ALL LIP-SYNC VIDEOS")
+    log("=" * 60)
+
+    lipsync_files: list[Path] = []
+
+    for index, (turn, audio_path) in enumerate(
+        zip(turns, audio_files)
+    ):
+        speaker = turn["speaker"]
+
+        log(
+            f"[LIPSYNC {index + 1}/{len(turns)}] "
+            f"{speaker}"
+        )
+
+        video_path = make_lipsync(
+            speaker,
+            audio_path,
+        )
+
+        lipsync_files.append(video_path)
+
+    log(
+        f"[PHASE 2 COMPLETE] "
+        f"{len(lipsync_files)} lip-sync videos ready."
+    )
+
+    return lipsync_files
+
+
+# ============================================================
+# ASSEMBLE ALL DIALOGUE BEFORE ZOOM
+# ============================================================
+
+def assemble_video(clips: list[Path]) -> None:
+    if not clips:
+        raise RuntimeError(
+            "No dialogue clips to assemble."
+        )
+
+    if len(clips) == 1:
+        shutil.copy2(clips[0], BASE_VIDEO)
+        return
+
+    lengths = [
+        duration(path)
+        for path in clips
+    ]
+
+    transition = min(
+        TRANSITION,
+        min(lengths) / 3,
+    )
+
+    inputs: list[str] = []
+
+    for path in clips:
+        inputs.extend([
+            "-i",
+            str(path),
+        ])
+
+    filters = []
+
+    for index in range(len(clips)):
+        filters.append(
+            f"[{index}:v]"
+            "settb=AVTB,setpts=PTS-STARTPTS"
+            f"[v{index}]"
+        )
+
+        filters.append(
+            f"[{index}:a]"
+            "aresample=44100,asetpts=PTS-STARTPTS"
+            f"[a{index}]"
+        )
+
+    current_v = "v0"
+    current_a = "a0"
+    elapsed = lengths[0]
+
+    for index in range(1, len(clips)):
+        offset = max(
+            0.0,
+            elapsed - transition,
+        )
+
+        next_v = f"vx{index}"
+        next_a = f"ax{index}"
+
+        filters.append(
+            f"[{current_v}][v{index}]"
+            f"xfade=transition=fade:"
+            f"duration={transition}:"
+            f"offset={offset:.4f}"
+            f"[{next_v}]"
+        )
+
+        filters.append(
+            f"[{current_a}][a{index}]"
+            f"acrossfade=d={transition}:"
+            "c1=tri:c2=tri"
+            f"[{next_a}]"
+        )
+
+        current_v = next_v
+        current_a = next_a
+
+        elapsed += lengths[index] - transition
+
+    BASE_VIDEO.unlink(missing_ok=True)
+
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            *inputs,
+            "-filter_complex",
+            ";".join(filters),
+            "-map", f"[{current_v}]",
+            "-map", f"[{current_a}]",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "19",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            str(BASE_VIDEO),
+        ],
+        "Assemble complete dialogue video",
+    )
+
+    if not valid_media(
+        BASE_VIDEO,
+        require_video=True,
+        require_audio=True,
+    ):
+        raise RuntimeError(
+            "Pre-zoom assembled video is invalid."
+        )
+
+
+# ============================================================
+# PHASE 3: APPLY ZOOM ONCE PER 60-SECOND SEGMENT
+# ============================================================
+
 def add_zoom_effect(
     source: Path,
     target: Path,
     index: int,
+    start: float,
+    length: float,
 ) -> None:
     if index % 2 == 0:
         zoom = (
-            "zoompan=z='min(zoom+0.0008,1.08)':d=1:"
+            f"zoompan=z='min(zoom+{ZOOM_SPEED},{ZOOM_AMOUNT})':"
+            "d=1:"
             "x='iw/2-(iw/zoom/2)':"
             "y='ih/2-(ih/zoom/2)':"
             f"s={WIDTH}x{HEIGHT}:fps={FPS}"
         )
     else:
         zoom = (
-            "zoompan=z='if(eq(on,1),1.08,max(zoom-0.0008,1.0))':d=1:"
+            f"zoompan=z='if(eq(on,1),{ZOOM_AMOUNT},"
+            f"max(zoom-{ZOOM_SPEED},1.0))':"
+            "d=1:"
             "x='iw/2-(iw/zoom/2)':"
             "y='ih/2-(ih/zoom/2)':"
             f"s={WIDTH}x{HEIGHT}:fps={FPS}"
         )
 
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     run(
         [
@@ -582,6 +866,8 @@ def add_zoom_effect(
             "-hide_banner",
             "-loglevel", "error",
             "-i", str(source),
+            "-ss", f"{start:.4f}",
+            "-t", f"{length:.4f}",
             "-vf", zoom,
             "-af", "aresample=44100",
             "-c:v", "libx264",
@@ -595,7 +881,7 @@ def add_zoom_effect(
             "-movflags", "+faststart",
             str(target),
         ],
-        "Zoom effect",
+        f"Zoom segment {index + 1}",
     )
 
     if not valid_media(
@@ -604,56 +890,33 @@ def add_zoom_effect(
         require_audio=True,
     ):
         raise RuntimeError(
-            f"Zoom render failed validation: {target}"
+            f"Zoom segment failed validation: {target}"
         )
 
 
-def assemble_video(clips: list[Path]) -> None:
-    if not clips:
-        raise RuntimeError("No dialogue clips to assemble.")
-
-    if len(clips) == 1:
-        shutil.copy2(clips[0], FINAL)
-        return
-
-    lengths = [duration(path) for path in clips]
-    transition = min(TRANSITION, min(lengths) / 3)
-
-    inputs: list[str] = []
-
-    for path in clips:
-        inputs.extend(["-i", str(path)])
-
-    filters = []
-
-    for i in range(len(clips)):
-        filters.append(
-            f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS[v{i}]"
-        )
-        filters.append(
-            f"[{i}:a]aresample=44100,asetpts=PTS-STARTPTS[a{i}]"
+def concat_zoom_segments(
+    segments: list[Path],
+) -> None:
+    if not segments:
+        raise RuntimeError(
+            "No zoom segments were generated."
         )
 
-    current_v, current_a = "v0", "a0"
-    elapsed = lengths[0]
-
-    for i in range(1, len(clips)):
-        offset = max(0.0, elapsed - transition)
-        next_v, next_a = f"vx{i}", f"ax{i}"
-
-        filters.append(
-            f"[{current_v}][v{i}]"
-            f"xfade=transition=fade:duration={transition}:"
-            f"offset={offset:.4f}[{next_v}]"
+    def escape_concat_path(path: Path) -> str:
+        return str(path.resolve()).replace(
+            "'",
+            "'\\''",
         )
 
-        filters.append(
-            f"[{current_a}][a{i}]"
-            f"acrossfade=d={transition}:c1=tri:c2=tri[{next_a}]"
-        )
+    CONCAT_LIST.write_text(
+        "".join(
+            f"file '{escape_concat_path(path)}'\n"
+            for path in segments
+        ),
+        encoding="utf-8",
+    )
 
-        current_v, current_a = next_v, next_a
-        elapsed += lengths[i] - transition
+    FINAL.unlink(missing_ok=True)
 
     run(
         [
@@ -661,24 +924,113 @@ def assemble_video(clips: list[Path]) -> None:
             "-y",
             "-hide_banner",
             "-loglevel", "error",
-            *inputs,
-            "-filter_complex", ";".join(filters),
-            "-map", f"[{current_v}]",
-            "-map", f"[{current_a}]",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "19",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "44100",
-            "-ac", "2",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(CONCAT_LIST),
+            "-c", "copy",
             "-movflags", "+faststart",
             str(FINAL),
         ],
-        "Final video assembly",
+        "Join all 60-second zoom segments",
     )
 
+
+def apply_zoom_every_minute() -> None:
+    log("")
+    log("=" * 60)
+    log("PHASE 3/3: APPLYING ZOOM EVERY 60 SECONDS")
+    log("=" * 60)
+
+    if not valid_media(
+        BASE_VIDEO,
+        require_video=True,
+        require_audio=True,
+    ):
+        raise RuntimeError(
+            "Cannot apply zoom: assembled base video is invalid."
+        )
+
+    total_duration = duration(BASE_VIDEO)
+
+    total_segments = math.ceil(
+        total_duration / ZOOM_INTERVAL
+    )
+
+    log(
+        f"[zoom] Total video duration: "
+        f"{total_duration:.2f} seconds"
+    )
+
+    log(
+        f"[zoom] Creating {total_segments} "
+        f"segments of up to {ZOOM_INTERVAL:.0f} seconds."
+    )
+
+    if ZOOM_SEGMENTS.exists():
+        shutil.rmtree(ZOOM_SEGMENTS)
+
+    ZOOM_SEGMENTS.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    rendered_segments: list[Path] = []
+
+    for index in range(total_segments):
+        start = index * ZOOM_INTERVAL
+
+        segment_length = min(
+            ZOOM_INTERVAL,
+            total_duration - start,
+        )
+
+        if segment_length <= 0:
+            continue
+
+        target = (
+            ZOOM_SEGMENTS
+            / f"zoom_{index:04d}.mp4"
+        )
+
+        log(
+            f"[zoom {index + 1}/{total_segments}] "
+            f"{start:.1f}s - "
+            f"{start + segment_length:.1f}s"
+        )
+
+        add_zoom_effect(
+            BASE_VIDEO,
+            target,
+            index,
+            start,
+            segment_length,
+        )
+
+        rendered_segments.append(target)
+
+    concat_zoom_segments(
+        rendered_segments
+    )
+
+    if not valid_media(
+        FINAL,
+        require_video=True,
+        require_audio=True,
+        expected_duration=total_duration,
+    ):
+        raise RuntimeError(
+            "Final zoomed video failed validation."
+        )
+
+    log(
+        "[PHASE 3 COMPLETE] "
+        "60-second zoom segments assembled."
+    )
+
+
+# ============================================================
+# FINAL VALIDATION AND MAIN
+# ============================================================
 
 def validate_output() -> None:
     if not valid_media(
@@ -692,7 +1044,8 @@ def validate_output() -> None:
 
     log(
         f"[done] {FINAL} | "
-        f"{FINAL.stat().st_size / 1024 / 1024:.2f} MB"
+        f"{FINAL.stat().st_size / 1024 / 1024:.2f} MB | "
+        f"{duration(FINAL):.2f} seconds"
     )
 
 
@@ -705,58 +1058,115 @@ def main() -> None:
         SEGMENTS,
         OUTPUT,
     ):
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
-    # Keep output directory limited to the final MP4.
+    # Keep output directory limited to one final MP4.
     for old in OUTPUT.iterdir():
         if old == FINAL:
             continue
 
         if old.is_file() or old.is_symlink():
             old.unlink(missing_ok=True)
+
         elif old.is_dir():
             shutil.rmtree(old)
 
     validate_inputs()
+
     turns = parse_script()
 
-    log(f"[script] {len(turns)} dialogue turns parsed")
+    log(
+        f"[script] {len(turns)} dialogue turns parsed"
+    )
 
-    # Reusable content-addressed caches are preserved.
-    for old in SEGMENTS.glob("*.mp4"):
-        old.unlink(missing_ok=True)
+    # Clear temporary render products, not reusable caches.
+    for folder in (
+        SEGMENTS,
+        ZOOM_SEGMENTS,
+    ):
+        if folder.exists():
+            shutil.rmtree(folder)
 
-    rendered: list[Path] = []
-
-    for index, turn in enumerate(turns):
-        speaker = turn["speaker"]
-        dialogue = turn["text"]
-
-        log(
-            f"[turn {index + 1}/{len(turns)}] "
-            f"{speaker}: {dialogue[:90]}"
+        folder.mkdir(
+            parents=True,
+            exist_ok=True,
         )
 
-        audio_path = get_speech(dialogue, speaker)
-        lipsync_path = make_lipsync(speaker, audio_path)
+    BASE_VIDEO.unlink(missing_ok=True)
+    CONCAT_LIST.unlink(missing_ok=True)
 
-        zoom_path = SEGMENTS / f"zoom_{index:04d}.mp4"
+    # PHASE 1: All TTS first.
+    audio_files = generate_all_audio(turns)
 
-        add_zoom_effect(
-            lipsync_path,
-            zoom_path,
-            index,
-        )
+    # PHASE 2: All lip-sync second.
+    lipsync_files = generate_all_lipsync(
+        turns,
+        audio_files,
+    )
 
-        rendered.append(zoom_path)
+    # Assemble dialogue in original script order.
+    log("")
+    log("[assembly] Combining all dialogue clips.")
 
-    assemble_video(rendered)
+    assemble_video(lipsync_files)
+
+    # PHASE 3: Zoom only after complete video assembly.
+    apply_zoom_every_minute()
+
     validate_output()
+
+    log("")
+    log("=" * 60)
+    log("PODCAST PIPELINE COMPLETED SUCCESSFULLY")
+    log(f"FINAL OUTPUT: {FINAL}")
+    log("=" * 60)
 
 
 if __name__ == "__main__":
     try:
         main()
+
     except Exception as error:
         log(f"[FATAL] {error}")
         raise
+```
+
+**Updated execution order:**
+
+```text
+INPUT SCRIPT
+     |
+     v
+70 DIALOGUE TURNS
+     |
+     v
+PHASE 1: ALL KOKORO AUDIO
+     |
+     v
+PHASE 2: ALL WAV2LIP VIDEOS
+     |
+     v
+ASSEMBLE COMPLETE VIDEO
+     |
+     v
+PHASE 3: ZOOM EVERY 60 SECONDS
+     |
+     v
+FINAL VALIDATION
+     |
+     v
+output/final_podcast.mp4
+```
+
+**इस बदलाव में:**
+- हर dialogue पर zoom processing बंद।
+- TTS और lip-sync अब अलग-अलग phases में।
+- Existing TTS और lip-sync cache सुरक्षित।
+- Dialogue का original order सुरक्षित।
+- Final output में केवल एक MP4।
+- Workflow YAML बदलने की जरूरत नहीं।
+
+**ध्यान दें:** यह code replacement है; अभी GitHub पर commit या Actions run नहीं किया गया है।
