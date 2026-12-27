@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Two-speaker podcast renderer with phased TTS, lip-sync and zoom processing."""
 
@@ -676,33 +677,201 @@ def generate_all_lipsync(
     log("")
     log("=" * 60)
     log("PHASE 2/3: GENERATING ALL LIP-SYNC VIDEOS")
+    log("OPTIMIZED: ONE MODEL LOAD FOR ALL PENDING TURNS")
     log("=" * 60)
 
-    lipsync_files: list[Path] = []
+    if len(turns) != len(audio_files):
+        raise RuntimeError(
+            "Dialogue turn count does not match audio file count."
+        )
+
+    lipsync_files: list[Path | None] = [None] * len(turns)
+    pending_tasks: list[dict[str, Any]] = []
 
     for index, (turn, audio_path) in enumerate(
         zip(turns, audio_files)
     ):
         speaker = turn["speaker"]
 
-        log(
-            f"[LIPSYNC {index + 1}/{len(turns)}] "
-            f"{speaker}"
-        )
-
-        video_path = make_lipsync(
+        sig = lipsync_signature(
             speaker,
             audio_path,
         )
 
-        lipsync_files.append(video_path)
+        output_path = LIPSYNC_CACHE / f"{sig}.mp4"
+        expected = duration(audio_path)
+
+        if cache_hit(
+            output_path,
+            sig,
+            require_video=True,
+            require_audio=True,
+            expected_duration=expected,
+        ):
+            log(
+                f"[lipsync-cache] HIT {index + 1}/{len(turns)} "
+                f"speaker={speaker} key={sig[:12]}"
+            )
+
+            lipsync_files[index] = output_path
+            continue
+
+        source_video = (
+            ROHAN_VIDEO
+            if speaker == "rohan"
+            else TARUN_VIDEO
+        )
+
+        looped = TEMP / (
+            f"{speaker}_loop_{sig[:12]}.mp4"
+        )
+
+        building_output = (
+            LIPSYNC_CACHE / f"{sig}.building.mp4"
+        )
+
+        looped.unlink(missing_ok=True)
+        building_output.unlink(missing_ok=True)
+
+        pending_tasks.append({
+            "index": index,
+            "speaker": speaker,
+            "source_video": str(source_video),
+            "audio": str(audio_path),
+            "looped": str(looped),
+            "building_output": str(building_output),
+            "output": str(output_path),
+            "signature": sig,
+            "expected_duration": expected,
+        })
+
+    log(
+        f"[lipsync] Cache hits: "
+        f"{len(turns) - len(pending_tasks)}"
+    )
+
+    log(
+        f"[lipsync] Pending inference tasks: "
+        f"{len(pending_tasks)}"
+    )
+
+    if pending_tasks:
+        LIPSYNC_CACHE.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        manifest = TEMP / "lipsync_batch_tasks.json"
+
+        manifest.write_text(
+            json.dumps(
+                pending_tasks,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        helper = ROOT / "src" / "wav2lip_batch.py"
+
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(helper),
+                    "--manifest",
+                    str(manifest),
+                    "--checkpoint",
+                    str(WAV2LIP_CHECKPOINT),
+                ],
+                cwd=str(ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+
+            assert process.stdout is not None
+
+            for line in process.stdout:
+                print(line, end="", flush=True)
+
+            return_code = process.wait()
+
+            if return_code != 0:
+                raise RuntimeError(
+                    "Persistent Wav2Lip batch process failed "
+                    f"with exit code {return_code}."
+                )
+
+            for task in pending_tasks:
+                building_output = Path(
+                    task["building_output"]
+                )
+
+                output_path = Path(
+                    task["output"]
+                )
+
+                expected = float(
+                    task["expected_duration"]
+                )
+
+                if not valid_media(
+                    building_output,
+                    require_video=True,
+                    require_audio=True,
+                    expected_duration=expected,
+                ):
+                    raise RuntimeError(
+                        "Wav2Lip output failed validation: "
+                        f"{building_output}"
+                    )
+
+                building_output.replace(output_path)
+
+                write_cache_metadata(
+                    output_path,
+                    task["signature"],
+                )
+
+                lipsync_files[int(task["index"])] = (
+                    output_path
+                )
+
+        finally:
+            manifest.unlink(missing_ok=True)
+
+            for task in pending_tasks:
+                Path(task["looped"]).unlink(
+                    missing_ok=True
+                )
+
+                Path(task["building_output"]).unlink(
+                    missing_ok=True
+                )
+
+    if any(path is None for path in lipsync_files):
+        raise RuntimeError(
+            "One or more dialogue lip-sync outputs are missing."
+        )
+
+    completed = [
+        path
+        for path in lipsync_files
+        if path is not None
+    ]
+
+    if len(completed) != len(turns):
+        raise RuntimeError(
+            "Final lip-sync output count does not match dialogue count."
+        )
 
     log(
         f"[PHASE 2 COMPLETE] "
-        f"{len(lipsync_files)} lip-sync videos ready."
+        f"{len(completed)} lip-sync videos ready."
     )
 
-    return lipsync_files
+    return completed
 
 
 # ============================================================
