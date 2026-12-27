@@ -108,34 +108,61 @@ def parse_script() -> list[dict[str, str]]:
 
     def flush():
         body = " ".join(" ".join(current_lines).split()).strip()
+
         if current_speaker and body:
             turns.append({
                 "speaker": current_speaker,
                 "text": body,
             })
+
         current_lines.clear()
 
+    # Supports English/Hindi labels and optional line numbering.
+    # Examples:
+    # Rohan:
+    # Tarun:
+    # रोहन:
+    # तरुण:
+    # 1. रोहन:
+    # 2. Rohan:
+    # ३. तरुण:
     pattern = re.compile(
-        r"^\s*(Rohan|Tarun)\s*:\s*(.*?)\s*$",
+        r"^\s*(?:(?:\d+|[०-९]+)\s*[.)-]\s*)?"
+        r"(Rohan|रोहन|Tarun|तरुण)\s*:\s*(.*?)\s*$",
         re.IGNORECASE,
     )
 
     for raw in text.replace("\r\n", "\n").splitlines():
         line = raw.strip()
+
         if not line:
             continue
 
         match = pattern.match(line)
+
         if match:
             flush()
-            current_speaker = match.group(1).lower()
-            if match.group(2):
-                current_lines.append(match.group(2))
+
+            speaker_label = match.group(1).strip().lower()
+
+            if speaker_label in ("rohan", "रोहन"):
+                current_speaker = "rohan"
+            else:
+                current_speaker = "tarun"
+
+            dialogue = match.group(2).strip()
+
+            if dialogue:
+                current_lines.append(dialogue)
+
         elif current_speaker:
+            # Continue the previous speaker's dialogue.
             current_lines.append(line)
+
         else:
             raise ValueError(
-                f"Script line must start with Rohan: or Tarun:: {line}"
+                f"Script line must start with a valid speaker label "
+                f"(Rohan:/रोहन:/Tarun:/तरुण:): {line}"
             )
 
     flush()
