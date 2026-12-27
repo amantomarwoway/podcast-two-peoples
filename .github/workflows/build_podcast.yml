@@ -30,6 +30,15 @@ jobs:
           python-version: "3.10"
           cache: pip
 
+      - name: Restore reusable podcast media cache
+        uses: actions/cache@v4
+        with:
+          path: temp/cache
+          key: podcast-media-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            podcast-media-${{ runner.os }}-${{ github.ref_name }}-
+            podcast-media-${{ runner.os }}-
+
       - name: Install system packages
         run: |
           sudo apt-get update
@@ -42,8 +51,7 @@ jobs:
             --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install project dependencies
-        run: |
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
       - name: Verify PyTorch and Transformers compatibility
         run: |
@@ -71,8 +79,8 @@ jobs:
           python - <<'PY'
           from pathlib import Path
 
-          audio_file = Path("Wav2Lip/audio.py")
-          source = audio_file.read_text(encoding="utf-8")
+          path = Path("Wav2Lip/audio.py")
+          source = path.read_text(encoding="utf-8")
 
           old = "return librosa.filters.mel(hp.sample_rate, hp.n_fft, n_mels=hp.num_mels,"
           new = "return librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft, n_mels=hp.num_mels,"
@@ -80,9 +88,9 @@ jobs:
           if new in source:
               print("Compatibility patch already present.")
           elif old in source:
-              audio_file.write_text(
+              path.write_text(
                   source.replace(old, new, 1),
-                  encoding="utf-8"
+                  encoding="utf-8",
               )
               print("Wav2Lip Librosa API patched.")
           else:
@@ -107,15 +115,15 @@ jobs:
           sys.path.insert(0, "Wav2Lip")
           import audio
 
-          test_signal = np.zeros(16000, dtype=np.float32)
-          mel = audio.melspectrogram(test_signal)
+          mel = audio.melspectrogram(
+              np.zeros(16000, dtype=np.float32)
+          )
 
-          assert mel.ndim == 2
-          assert mel.shape[0] == 80, mel.shape
+          assert mel.ndim == 2 and mel.shape[0] == 80, mel.shape
 
           print(
               f"Librosa {librosa.__version__}: "
-              f"Wav2Lip mel test passed: {mel.shape}"
+              f"mel test passed: {mel.shape}"
           )
           PY
 
@@ -172,6 +180,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email \
               "41898282+github-actions[bot]@users.noreply.github.com"
+
             git add "$FILE"
 
             if ! git diff --cached --quiet; then
