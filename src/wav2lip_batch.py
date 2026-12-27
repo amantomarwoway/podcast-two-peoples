@@ -23,6 +23,10 @@ WIDTH = 1280
 HEIGHT = 720
 FPS = 25
 PADS = (0, 20, 0, 0)
+FACE_CACHE_VERSION = 2
+FACE_CROP_SIZE = 96
+
+_HASH_CACHE: dict[str, str] = {}
 
 
 def log(message: str) -> None:
@@ -30,39 +34,21 @@ def log(message: str) -> None:
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
+    key = str(path.resolve())
 
-    with path.open("rb") as handle:
-        for chunk in iter(
-            lambda: handle.read(1024 * 1024),
-            b"",
-        ):
-            digest.update(chunk)
+    if key not in _HASH_CACHE:
+        digest = hashlib.sha256()
 
-    return digest.hexdigest()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
 
+        _HASH_CACHE[key] = digest.hexdigest()
 
-def frame_key(frame: np.ndarray) -> str:
-    # Compact fingerprint avoids hashing several MB per frame per turn.
-    fingerprint = cv2.resize(
-        frame,
-        (160, 90),
-        interpolation=cv2.INTER_AREA,
-    )
-
-    digest = hashlib.blake2b(digest_size=20)
-    digest.update(str(frame.shape).encode("ascii"))
-    digest.update(
-        np.ascontiguousarray(fingerprint).tobytes()
-    )
-
-    return digest.hexdigest()
+    return _HASH_CACHE[key]
 
 
-def run_ffmpeg(
-    command: list[str],
-    label: str,
-) -> None:
+def run_ffmpeg(command: list[str], label: str) -> None:
     result = subprocess.run(
         command,
         cwd=str(ROOT),
@@ -82,7 +68,7 @@ def normalize_source_video(
     source: Path,
     speaker: str,
 ) -> Path:
-    """Create one canonical 720p/25fps copy per speaker source clip."""
+    """Create/reuse one canonical 720p/25fps source per speaker."""
 
     if not source.is_file():
         raise FileNotFoundError(source)
@@ -96,7 +82,7 @@ def normalize_source_video(
 
     if target.is_file() and target.stat().st_size > 0:
         log(
-            f"[source-cache] HIT speaker={speaker} "
+            f"[source-cache] HIT speaker={speaker}; "
             "normalized clip reused"
         )
         return target
@@ -194,308 +180,428 @@ def install_model_cache(inference) -> None:
 
         if key not in models:
             log(
-                "[Wav2Lip] Loading neural model once..."
+                "[Wav2Lip] Loading neural model once "
+                "for this batch..."
             )
 
-            models[key] = original_loader(
-                checkpoint_path
-            )
+            models[key] = original_loader(checkpoint_path)
 
         return models[key]
 
     inference.load_model = cached_loader
 
 
+def _face_cache_identity(
+    video_path: Path,
+    detector_path: Path,
+) -> tuple[str, str, str]:
+
+    video_hash = sha256_file(video_path)
+    detector_hash = sha256_file(detector_path)
+
+    identity = hashlib.sha256(
+        (
+            f"v={FACE_CACHE_VERSION}|video={video_hash}|"
+            f"detector={detector_hash}|size={WIDTH}x{HEIGHT}|"
+            f"fps={FPS}|pads={PADS}"
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return identity, video_hash, detector_hash
+
+
+def _valid_box(
+    box: Any,
+    width: int,
+    height: int,
+) -> bool:
+
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return False
+
+    try:
+        y1, y2, x1, x2 = (
+            int(value) for value in box
+        )
+    except (TypeError, ValueError):
+        return False
+
+    return (
+        0 <= y1 < y2 <= height
+        and 0 <= x1 < x2 <= width
+    )
+
+
+def _read_face_cache(
+    cache_path: Path,
+    identity: str,
+) -> list[tuple[int, int, int, int]] | None:
+
+    if not cache_path.is_file():
+        return None
+
+    try:
+        payload = json.loads(
+            cache_path.read_text(encoding="utf-8")
+        )
+
+        if payload.get("identity") != identity:
+            return None
+
+        width = int(payload["width"])
+        height = int(payload["height"])
+        raw_boxes = payload["boxes"]
+
+        if (
+            width != WIDTH
+            or height != HEIGHT
+            or not isinstance(raw_boxes, list)
+        ):
+            return None
+
+        boxes = []
+
+        for box in raw_boxes:
+            if not _valid_box(box, width, height):
+                return None
+
+            boxes.append(
+                tuple(int(value) for value in box)
+            )
+
+        if not boxes:
+            return None
+
+        return boxes
+
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        json.JSONDecodeError,
+    ):
+        return None
+
+
+def _detect_source_boxes(
+    detector,
+    video_path: Path,
+    speaker: str,
+) -> list[tuple[int, int, int, int]]:
+    """Run SFD once over each frame of one normalized source clip."""
+
+    capture = cv2.VideoCapture(str(video_path))
+
+    if not capture.isOpened():
+        raise RuntimeError(
+            f"Could not open normalized source: {video_path}"
+        )
+
+    pady1, pady2, padx1, padx2 = PADS
+
+    boxes: list[tuple[int, int, int, int]] = []
+    batch: list[np.ndarray] = []
+
+    batch_size = 16
+
+    def detect_batch() -> None:
+        nonlocal batch_size
+
+        if not batch:
+            return
+
+        offset = 0
+        current_size = min(
+            batch_size,
+            len(batch),
+        )
+
+        while offset < len(batch):
+
+            size = min(
+                current_size,
+                len(batch) - offset,
+            )
+
+            try:
+                predictions = (
+                    detector.get_detections_for_batch(
+                        np.asarray(
+                            batch[offset:offset + size]
+                        )
+                    )
+                )
+
+            except RuntimeError:
+
+                if size <= 1:
+                    raise
+
+                current_size = max(
+                    1,
+                    size // 2,
+                )
+
+                batch_size = min(
+                    batch_size,
+                    current_size,
+                )
+
+                log(
+                    "[face-cache] SFD batch reduced "
+                    f"to {current_size} after memory pressure"
+                )
+
+                continue
+
+            if len(predictions) != size:
+                raise RuntimeError(
+                    f"SFD returned {len(predictions)} boxes "
+                    f"for {size} frames."
+                )
+
+            for rect, frame in zip(
+                predictions,
+                batch[offset:offset + size],
+            ):
+
+                if rect is None:
+                    raise ValueError(
+                        f"Face not detected in {speaker} "
+                        "source frame. The source clip must "
+                        "keep the speaker's face visible."
+                    )
+
+                y1 = max(
+                    0,
+                    int(rect[1]) - pady1,
+                )
+
+                y2 = min(
+                    frame.shape[0],
+                    int(rect[3]) + pady2,
+                )
+
+                x1 = max(
+                    0,
+                    int(rect[0]) - padx1,
+                )
+
+                x2 = min(
+                    frame.shape[1],
+                    int(rect[2]) + padx2,
+                )
+
+                box = (y1, y2, x1, x2)
+
+                if not _valid_box(
+                    box,
+                    frame.shape[1],
+                    frame.shape[0],
+                ):
+                    raise ValueError(
+                        f"Invalid face box for {speaker}: {box}"
+                    )
+
+                boxes.append(box)
+
+            offset += size
+
+        batch.clear()
+
+    frame_count = 0
+
+    try:
+        while True:
+
+            ok, frame = capture.read()
+
+            if not ok:
+                break
+
+            frame_count += 1
+            batch.append(frame)
+
+            if len(batch) >= batch_size:
+                detect_batch()
+
+        detect_batch()
+
+    finally:
+        capture.release()
+
+    if frame_count == 0 or len(boxes) != frame_count:
+        raise RuntimeError(
+            f"Face detection count mismatch for {speaker}: "
+            f"{len(boxes)} boxes / {frame_count} frames"
+        )
+
+    return boxes
+
+
 def load_face_coordinate_cache(
     inference,
     normalized_sources: dict[str, Path],
-) -> dict[
-    str,
-    dict[str, tuple[int, int, int, int]],
-]:
-    """
-    Detect each unique normalized source frame once.
-    Persist its face coordinates for future workflow runs.
-    """
-
-    detector = inference.face_detection.FaceAlignment(
-        inference.face_detection.LandmarksType._2D,
-        flip_input=False,
-        device=inference.device,
-    )
-
-    cache_by_speaker = {}
-
-    pady1, pady2, padx1, padx2 = PADS
+) -> dict[str, list[tuple[int, int, int, int]]]:
 
     FACE_CACHE_DIR.mkdir(
         parents=True,
         exist_ok=True,
     )
 
+    detector_path = (
+        WAV2LIP_DIR
+        / "face_detection"
+        / "detection"
+        / "sfd"
+        / "s3fd.pth"
+    )
+
+    if not detector_path.is_file():
+        raise FileNotFoundError(detector_path)
+
+    boxes_by_speaker = {}
+
+    pending = []
+
     for speaker, video_path in normalized_sources.items():
 
-        video_hash = sha256_file(video_path)
-
-        detector_hash = sha256_file(
-            WAV2LIP_DIR
-            / "face_detection"
-            / "detection"
-            / "sfd"
-            / "s3fd.pth"
+        identity, video_hash, detector_hash = (
+            _face_cache_identity(
+                video_path,
+                detector_path,
+            )
         )
-
-        cache_key = hashlib.sha256(
-            (
-                f"{video_hash}|{detector_hash}|"
-                f"{WIDTH}x{HEIGHT}|{FPS}|{PADS}"
-            ).encode()
-        ).hexdigest()
 
         cache_path = (
             FACE_CACHE_DIR
-            / f"{speaker}_{cache_key}.json"
+            / f"{speaker}_{identity}.json"
         )
 
-        # Reuse previously calculated face coordinates.
-        if cache_path.is_file():
-            try:
-                payload = json.loads(
-                    cache_path.read_text(
-                        encoding="utf-8"
-                    )
+        boxes = _read_face_cache(
+            cache_path,
+            identity,
+        )
+
+        if boxes is not None:
+
+            boxes_by_speaker[speaker] = boxes
+
+            log(
+                f"[face-cache] HIT speaker={speaker}; "
+                f"{len(boxes)} frame coordinates reused; "
+                "SFD not loaded"
+            )
+
+        else:
+
+            pending.append(
+                (
+                    speaker,
+                    video_path,
+                    identity,
+                    video_hash,
+                    detector_hash,
+                    cache_path,
                 )
+            )
 
-                if payload.get("cache_key") == cache_key:
-                    mapping = {
-                        key: tuple(int(v) for v in box)
-                        for key, box
-                        in payload["boxes"].items()
-                    }
+    # Load SFD only if at least one speaker cache is missing.
+    detector = None
 
-                    if mapping:
-                        cache_by_speaker[speaker] = mapping
+    if pending:
 
-                        log(
-                            f"[face-cache] HIT speaker={speaker}; "
-                            f"{len(mapping)} frame boxes reused"
-                        )
+        log(
+            "[face-cache] Loading SFD once "
+            "for source-cache misses..."
+        )
 
-                        continue
+        detector = (
+            inference.face_detection.FaceAlignment(
+                inference.face_detection.LandmarksType._2D,
+                flip_input=False,
+                device=inference.device,
+            )
+        )
 
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                KeyError,
-            ):
-                log(
-                    f"[face-cache] Invalid cache for {speaker}; "
-                    "rebuilding"
-                )
+        inference._podcast_face_detector = detector
+
+    # Reuse one detector instance for all missing speaker caches.
+    for (
+        speaker,
+        video_path,
+        identity,
+        video_hash,
+        detector_hash,
+        cache_path,
+    ) in pending:
 
         log(
             f"[face-cache] MISS speaker={speaker}; "
-            "scanning source frames once"
+            "running one source-level face scan"
         )
 
-        capture = cv2.VideoCapture(
-            str(video_path)
+        boxes = _detect_source_boxes(
+            detector,
+            video_path,
+            speaker,
         )
 
-        if not capture.isOpened():
-            raise RuntimeError(
-                f"Could not open normalized source: {video_path}"
-            )
+        payload = {
+            "version": FACE_CACHE_VERSION,
+            "identity": identity,
+            "video_sha256": video_hash,
+            "detector_sha256": detector_hash,
+            "speaker": speaker,
+            "width": WIDTH,
+            "height": HEIGHT,
+            "fps": FPS,
+            "pads": list(PADS),
+            "frame_count": len(boxes),
+            "boxes": [
+                list(box)
+                for box in boxes
+            ],
+        }
 
-        mapping = {}
+        temporary = cache_path.with_suffix(
+            ".json.tmp"
+        )
 
-        batch_frames: list[np.ndarray] = []
-        batch_keys: list[str] = []
-
-        batch_size = 16
-
-        def detect_pending_batch() -> None:
-            nonlocal batch_size
-
-            if not batch_frames:
-                return
-
-            current_size = min(
-                batch_size,
-                len(batch_frames),
-            )
-
-            offset = 0
-
-            while offset < len(batch_frames):
-
-                size = min(
-                    current_size,
-                    len(batch_frames) - offset,
-                )
-
-                try:
-                    predictions = (
-                        detector.get_detections_for_batch(
-                            np.asarray(
-                                batch_frames[
-                                    offset:offset + size
-                                ]
-                            )
-                        )
-                    )
-
-                except RuntimeError:
-
-                    if size <= 1:
-                        raise
-
-                    current_size = max(
-                        1,
-                        size // 2,
-                    )
-
-                    batch_size = min(
-                        batch_size,
-                        current_size,
-                    )
-
-                    log(
-                        "[face-cache] Detection batch "
-                        f"reduced to {current_size} "
-                        "after memory pressure"
-                    )
-
-                    continue
-
-                for key, rect, frame in zip(
-                    batch_keys[offset:offset + size],
-                    predictions,
-                    batch_frames[offset:offset + size],
-                ):
-
-                    if rect is None:
-                        raise ValueError(
-                            f"Face not detected in {speaker} "
-                            "source frame. Check that the "
-                            "source clip continuously contains "
-                            "the speaker's face."
-                        )
-
-                    y1 = max(
-                        0,
-                        int(rect[1]) - pady1,
-                    )
-
-                    y2 = min(
-                        frame.shape[0],
-                        int(rect[3]) + pady2,
-                    )
-
-                    x1 = max(
-                        0,
-                        int(rect[0]) - padx1,
-                    )
-
-                    x2 = min(
-                        frame.shape[1],
-                        int(rect[2]) + padx2,
-                    )
-
-                    if x2 <= x1 or y2 <= y1:
-                        raise ValueError(
-                            f"Invalid face box detected for "
-                            f"{speaker}: {(x1, y1, x2, y2)}"
-                        )
-
-                    mapping[key] = (
-                        y1,
-                        y2,
-                        x1,
-                        x2,
-                    )
-
-                offset += size
-
-            batch_frames.clear()
-            batch_keys.clear()
-
-        frame_count = 0
-
-        try:
-            while True:
-
-                ok, frame = capture.read()
-
-                if not ok:
-                    break
-
-                frame_count += 1
-
-                key = frame_key(frame)
-
-                if (
-                    key in mapping
-                    or key in batch_keys
-                ):
-                    continue
-
-                batch_keys.append(key)
-                batch_frames.append(frame)
-
-                if len(batch_frames) >= batch_size:
-                    detect_pending_batch()
-
-            detect_pending_batch()
-
-        finally:
-            capture.release()
-
-        if frame_count == 0 or not mapping:
-            raise RuntimeError(
-                "No detectable frames found in normalized "
-                f"source: {video_path}"
-            )
-
-        # Save face coordinates for future workflow runs.
-        cache_path.write_text(
+        temporary.write_text(
             json.dumps(
-                {
-                    "cache_key": cache_key,
-                    "speaker": speaker,
-                    "frame_count": frame_count,
-                    "unique_frame_count": len(mapping),
-                    "boxes": {
-                        key: list(box)
-                        for key, box in mapping.items()
-                    },
-                },
+                payload,
                 separators=(",", ":"),
             ),
             encoding="utf-8",
         )
 
-        cache_by_speaker[speaker] = mapping
+        temporary.replace(cache_path)
+
+        boxes_by_speaker[speaker] = boxes
 
         log(
             f"[face-cache] SAVED speaker={speaker}; "
-            f"{len(mapping)} unique frames detected once"
+            f"{len(boxes)} source frames detected exactly once"
         )
 
-    # Keep detector alive for the complete batch.
-    inference._podcast_face_detector = detector
-
-    return cache_by_speaker
+    return boxes_by_speaker
 
 
 def install_cached_face_detect(
     inference,
     boxes_by_speaker,
 ) -> None:
+    """Serve cached coordinates and 96x96 face crops."""
 
     current_speaker = {
         "value": None,
+    }
+
+    crop_cache: dict[str, dict[int, np.ndarray]] = {
+        speaker: {}
+        for speaker in boxes_by_speaker
     }
 
     def cached_face_detect(images):
@@ -508,81 +614,48 @@ def install_cached_face_detect(
                 f"speaker={speaker}"
             )
 
-        mapping = boxes_by_speaker[speaker]
+        boxes = boxes_by_speaker[speaker]
+        crops = crop_cache[speaker]
 
-        results = []
-        resolved_boxes = []
-
-        for frame in images:
-
-            key = frame_key(frame)
-
-            box = mapping.get(key)
-
-            if box is None:
-
-                # Defensive fallback for an unseen frame.
-                # Normal runs should use the precomputed cache.
-                detector = (
-                    inference._podcast_face_detector
-                )
-
-                prediction = (
-                    detector.get_detections_for_batch(
-                        np.asarray([frame])
-                    )[0]
-                )
-
-                if prediction is None:
-                    raise ValueError(
-                        "Face not detected in an uncached "
-                        f"{speaker} frame"
-                    )
-
-                pady1, pady2, padx1, padx2 = PADS
-
-                box = (
-                    max(
-                        0,
-                        int(prediction[1]) - pady1,
-                    ),
-                    min(
-                        frame.shape[0],
-                        int(prediction[3]) + pady2,
-                    ),
-                    max(
-                        0,
-                        int(prediction[0]) - padx1,
-                    ),
-                    min(
-                        frame.shape[1],
-                        int(prediction[2]) + padx2,
-                    ),
-                )
-
-                mapping[key] = box
-
-            resolved_boxes.append(box)
-
-        boxes = np.asarray(
-            resolved_boxes,
-            dtype=np.int32,
-        )
-
-        if not inference.args.nosmooth:
-            boxes = inference.get_smoothened_boxes(
-                boxes,
-                T=5,
+        # Wav2Lip may truncate source frames to audio length.
+        if len(images) > len(boxes):
+            raise RuntimeError(
+                f"Frame/face-cache mismatch for {speaker}: "
+                f"{len(images)} inference frames vs "
+                f"{len(boxes)} cached boxes. "
+                "The normalized source changed after "
+                "face-cache creation."
             )
 
-        for frame, (y1, y2, x1, x2) in zip(
-            images,
-            boxes,
-        ):
+        results = []
+
+        for frame_index, frame in enumerate(images):
+
+            y1, y2, x1, x2 = boxes[frame_index]
+
+            face = crops.get(frame_index)
+
+            if face is None:
+
+                face = frame[y1:y2, x1:x2]
+
+                if face.size == 0:
+                    raise RuntimeError(
+                        f"Empty face crop for {speaker}, "
+                        f"frame {frame_index}"
+                    )
+
+                face = cv2.resize(
+                    face,
+                    (FACE_CROP_SIZE, FACE_CROP_SIZE),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+
+                crops[frame_index] = face
 
             results.append(
                 [
-                    frame[y1:y2, x1:x2],
+                    face,
                     (
                         int(y1),
                         int(y2),
@@ -600,6 +673,10 @@ def install_cached_face_detect(
         current_speaker
     )
 
+    inference._podcast_face_crop_cache = (
+        crop_cache
+    )
+
 
 def process_task(
     inference,
@@ -611,12 +688,8 @@ def process_task(
 ) -> None:
 
     speaker = str(task["speaker"])
-
     audio_path = Path(task["audio"])
-
-    output = Path(
-        task["building_output"]
-    )
+    output = Path(task["building_output"])
 
     if not audio_path.is_file():
         raise FileNotFoundError(audio_path)
@@ -625,9 +698,7 @@ def process_task(
         f"\n[LIP-SYNC {index}/{total}] {speaker}"
     )
 
-    inference._podcast_current_speaker["value"] = (
-        speaker
-    )
+    inference._podcast_current_speaker["value"] = speaker
 
     inference.args = inference.parser.parse_args(
         [
@@ -648,10 +719,9 @@ def process_task(
         ]
     )
 
-    inference.args.img_size = 96
+    inference.args.img_size = FACE_CROP_SIZE
 
     result_video = TEMP / "result.avi"
-
     result_video.unlink(missing_ok=True)
     output.unlink(missing_ok=True)
 
@@ -669,8 +739,7 @@ def process_task(
             or output.stat().st_size == 0
         ):
             raise RuntimeError(
-                "Wav2Lip did not create output: "
-                f"{output}"
+                f"Wav2Lip did not create output: {output}"
             )
 
         log(
@@ -698,13 +767,10 @@ def main() -> None:
     args = parser.parse_args()
 
     manifest = Path(args.manifest)
-
     checkpoint = Path(args.checkpoint)
 
     tasks = json.loads(
-        manifest.read_text(
-            encoding="utf-8"
-        )
+        manifest.read_text(encoding="utf-8")
     )
 
     if not isinstance(tasks, list):
@@ -726,60 +792,44 @@ def main() -> None:
         exist_ok=True,
     )
 
-    original_source_by_speaker: dict[
-        str,
-        Path,
-    ] = {}
+    original_sources = {}
+    normalized_sources = {}
 
-    normalized_source_by_speaker: dict[
-        str,
-        Path,
-    ] = {}
-
-    # Normalize each speaker source exactly once.
+    # Normalize every unique speaker source only once.
     for task in tasks:
 
         speaker = str(task["speaker"])
+        source = Path(task["source_video"])
 
-        source = Path(
-            task["source_video"]
-        )
-
-        if speaker in original_source_by_speaker:
+        if speaker in original_sources:
 
             if (
-                original_source_by_speaker[
-                    speaker
-                ].resolve()
+                original_sources[speaker].resolve()
                 != source.resolve()
             ):
                 raise RuntimeError(
-                    "Multiple source clips supplied "
+                    f"Multiple source clips supplied "
                     f"for speaker={speaker}"
                 )
 
             continue
 
-        original_source_by_speaker[speaker] = (
-            source
-        )
+        original_sources[speaker] = source
 
-        normalized_source_by_speaker[speaker] = (
+        normalized_sources[speaker] = (
             normalize_source_video(
                 source,
                 speaker,
             )
         )
 
-    # Load Wav2Lip inference once.
     inference = load_inference(checkpoint)
 
     install_model_cache(inference)
 
-    # Precompute or reuse face coordinates.
     boxes_by_speaker = load_face_coordinate_cache(
         inference,
-        normalized_source_by_speaker,
+        normalized_sources,
     )
 
     install_cached_face_detect(
@@ -790,13 +840,12 @@ def main() -> None:
     log(
         f"[Wav2Lip] Persistent batch started: "
         f"{len(tasks)} tasks; "
-        f"{len(normalized_source_by_speaker)} "
-        "normalized speaker clips; "
-        "face coordinates precomputed/reused "
-        "per source frame."
+        f"{len(normalized_sources)} normalized speaker clips; "
+        "source-frame face coordinates and "
+        "96x96 crops cached."
     )
 
-    # Process every dialogue in its original task order.
+    # Preserve exact dialogue/script order.
     for index, task in enumerate(
         tasks,
         start=1,
@@ -808,7 +857,7 @@ def main() -> None:
             inference,
             task,
             checkpoint,
-            normalized_source_by_speaker[speaker],
+            normalized_sources[speaker],
             index,
             len(tasks),
         )
