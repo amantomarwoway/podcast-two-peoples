@@ -1,6 +1,3 @@
-**File: `src/main.py` — Complete replacement**
-
-```python
 #!/usr/bin/env python3
 """Two-speaker podcast renderer with phased TTS, lip-sync and zoom processing."""
 
@@ -1132,41 +1129,3 @@ if __name__ == "__main__":
     except Exception as error:
         log(f"[FATAL] {error}")
         raise
-```
-
-**Updated execution order:**
-
-```text
-INPUT SCRIPT
-     |
-     v
-70 DIALOGUE TURNS
-     |
-     v
-PHASE 1: ALL KOKORO AUDIO
-     |
-     v
-PHASE 2: ALL WAV2LIP VIDEOS
-     |
-     v
-ASSEMBLE COMPLETE VIDEO
-     |
-     v
-PHASE 3: ZOOM EVERY 60 SECONDS
-     |
-     v
-FINAL VALIDATION
-     |
-     v
-output/final_podcast.mp4
-```
-
-**इस बदलाव में:**
-- हर dialogue पर zoom processing बंद।
-- TTS और lip-sync अब अलग-अलग phases में।
-- Existing TTS और lip-sync cache सुरक्षित।
-- Dialogue का original order सुरक्षित।
-- Final output में केवल एक MP4।
-- Workflow YAML बदलने की जरूरत नहीं।
-
-**ध्यान दें:** यह code replacement है; अभी GitHub पर commit या Actions run नहीं किया गया है।
