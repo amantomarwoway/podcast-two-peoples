@@ -1,0 +1,118 @@
+
+name: Build Rohan Tarun Podcast
+
+on:
+  push:
+    paths:
+      - "input/**"
+      - "src/**"
+      - "requirements.txt"
+      - ".github/workflows/build_podcast.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg espeak-ng libsndfile1
+
+      - name: Install PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.5.1 torchaudio==2.5.1 \
+            --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install project dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Download Wav2Lip source
+        run: |
+          git clone --depth 1 \
+            https://github.com/Rudrabha/Wav2Lip.git Wav2Lip
+
+      - name: Install Wav2Lip dependencies
+        run: |
+          pip install gdown
+          pip install -r Wav2Lip/requirements.txt || true
+
+      - name: Download Wav2Lip checkpoint
+        run: |
+          mkdir -p Wav2Lip/checkpoints
+          wget -L \
+            "https://github.com/justinjohn0306/Wav2Lip/releases/download/models/wav2lip_gan.pth" \
+            -O Wav2Lip/checkpoints/wav2lip_gan.pth
+          test -s Wav2Lip/checkpoints/wav2lip_gan.pth
+
+      - name: Download face detector
+        run: |
+          mkdir -p Wav2Lip/face_detection/detection/sfd
+          wget -L \
+            "https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth" \
+            -O Wav2Lip/face_detection/detection/sfd/s3fd.pth
+          test -s Wav2Lip/face_detection/detection/sfd/s3fd.pth
+
+      - name: Validate input files
+        run: |
+          test -s input/rohan_clip.mp4
+          test -s input/tarun_clip.mp4
+          test -s input/rohan_tarun_speech.txt
+
+      - name: Run podcast pipeline
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python src/main.py
+
+      - name: Verify final video
+        run: |
+          test -s output/final_podcast.mp4
+          ffprobe -v error \
+            -show_entries format=duration,size \
+            -show_entries stream=codec_type,width,height \
+            -of json output/final_podcast.mp4
+
+      - name: Upload final video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-podcast
+          path: output/final_podcast.mp4
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Commit final video when under GitHub limit
+        run: |
+          FILE=output/final_podcast.mp4
+          SIZE=$(stat -c%s "$FILE")
+
+          if [ "$SIZE" -lt 104857600 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "$FILE"
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: build final podcast [skip ci]"
+              git push
+            fi
+          else
+            echo "Video exceeds 100 MB; use workflow artifact."
+          fi
