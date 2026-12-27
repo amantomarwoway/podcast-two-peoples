@@ -3,40 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-
 ROOT = Path(__file__).resolve().parents[1]
 TEMP = ROOT / "temp"
 WAV2LIP_DIR = ROOT / "Wav2Lip"
-
-WIDTH = 1280
-HEIGHT = 720
-FPS = 25
-
-
-def run_command(command: list[str], label: str) -> None:
-    print(f"\n[{label}]")
-
-    result = subprocess.run(
-        command,
-        cwd=str(ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-
-    if result.stdout:
-        print(result.stdout, flush=True)
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"{label} failed with exit code {result.returncode}"
-        )
 
 
 def prepare_video(task: dict[str, Any]) -> None:
@@ -45,80 +18,61 @@ def prepare_video(task: dict[str, Any]) -> None:
     duration = float(task["expected_duration"])
 
     if not source.is_file():
-        raise FileNotFoundError(
-            f"Speaker source video not found: {source}"
-        )
+        raise FileNotFoundError(source)
 
-    destination.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
+    destination.parent.mkdir(parents=True, exist_ok=True)
     destination.unlink(missing_ok=True)
 
-    run_command(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(source),
-            "-t",
-            f"{duration:.4f}",
-            "-an",
-            "-vf",
-            (
-                f"scale={WIDTH}:{HEIGHT}:"
-                "force_original_aspect_ratio=decrease,"
-                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
-                f"fps={FPS},setsar=1"
-            ),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            str(destination),
-        ],
-        f"Preparing {task['speaker']} video",
+    import subprocess
+
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-stream_loop", "-1", "-i", str(source),
+        "-t", f"{duration:.4f}",
+        "-an",
+        "-vf",
+        (
+            "scale=1280:720:force_original_aspect_ratio=decrease,"
+            "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+            "fps=25,setsar=1"
+        ),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        str(destination),
+    ]
+
+    result = subprocess.run(
+        command,
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
     )
 
-
-def load_wav2lip_module(
-    checkpoint: Path,
-):
-    if not checkpoint.is_file():
-        raise FileNotFoundError(
-            f"Wav2Lip checkpoint not found: {checkpoint}"
+    if result.returncode:
+        raise RuntimeError(
+            f"FFmpeg preparation failed:\n{result.stderr[-5000:]}"
         )
 
+
+def load_inference(checkpoint: Path):
     inference_file = WAV2LIP_DIR / "inference.py"
 
     if not inference_file.is_file():
-        raise FileNotFoundError(
-            f"Wav2Lip inference.py not found: {inference_file}"
-        )
+        raise FileNotFoundError(inference_file)
+
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
 
     sys.path.insert(0, str(WAV2LIP_DIR))
 
-    # inference.py parses arguments during import.
     sys.argv = [
         str(inference_file),
-        "--checkpoint_path",
-        str(checkpoint),
-        "--face",
-        str(TEMP / "placeholder.mp4"),
-        "--audio",
-        str(TEMP / "placeholder.wav"),
-        "--outfile",
-        str(TEMP / "placeholder_output.mp4"),
+        "--checkpoint_path", str(checkpoint),
+        "--face", str(TEMP / "placeholder.mp4"),
+        "--audio", str(TEMP / "placeholder.wav"),
+        "--outfile", str(TEMP / "placeholder_output.mp4"),
     ]
 
     import inference
@@ -126,29 +80,25 @@ def load_wav2lip_module(
     return inference
 
 
-def install_model_cache(inference):
-    original_load_model = inference.load_model
-    cached_models: dict[str, Any] = {}
+def install_model_cache(inference) -> None:
+    original_loader = inference.load_model
+    models = {}
 
-    def cached_load_model(checkpoint_path):
+    def cached_loader(checkpoint_path):
         key = str(Path(checkpoint_path).resolve())
 
-        if key not in cached_models:
-            print(
-                "[Wav2Lip] Loading model for the batch...",
-                flush=True,
-            )
+        if key not in models:
+            print("[Wav2Lip] Loading model once...", flush=True)
+            models[key] = original_loader(checkpoint_path)
 
-            cached_models[key] = original_load_model(
-                checkpoint_path
-            )
+        return models[key]
 
-        return cached_models[key]
-
-    inference.load_model = cached_load_model
+    inference.load_model = cached_loader
 
 
-def install_face_detector_cache(inference):
+def install_face_detector_cache(inference) -> None:
+    import numpy as np
+
     detector = inference.face_detection.FaceAlignment(
         inference.face_detection.LandmarksType._2D,
         flip_input=False,
@@ -156,220 +106,108 @@ def install_face_detector_cache(inference):
     )
 
     def cached_face_detect(images):
-        import numpy as np
-
         batch_size = inference.args.face_det_batch_size
 
         while True:
             predictions = []
 
             try:
-                for start in range(
-                    0,
-                    len(images),
-                    batch_size,
-                ):
-                    batch = np.array(
-                        images[start:start + batch_size]
-                    )
-
+                for start in range(0, len(images), batch_size):
+                    batch = np.asarray(images[start:start + batch_size])
                     predictions.extend(
-                        detector.get_detections_for_batch(
-                            batch
-                        )
+                        detector.get_detections_for_batch(batch)
                     )
 
             except RuntimeError:
-                if batch_size == 1:
-                    raise RuntimeError(
-                        "Face detection failed even with batch size 1."
-                    )
+                if batch_size <= 1:
+                    raise
 
                 batch_size = max(1, batch_size // 2)
-
                 print(
-                    "[Wav2Lip] Reducing face detection batch size "
-                    f"to {batch_size}",
+                    f"[Wav2Lip] Face batch reduced to {batch_size}",
                     flush=True,
                 )
-
                 continue
 
             break
 
         results = []
-
         pady1, pady2, padx1, padx2 = inference.args.pads
 
         for rect, frame in zip(predictions, images):
             if rect is None:
-                raise ValueError(
-                    "Face not detected in one or more video frames."
-                )
+                raise ValueError("Face not detected in a video frame.")
 
             y1 = max(0, rect[1] - pady1)
             y2 = min(frame.shape[0], rect[3] + pady2)
             x1 = max(0, rect[0] - padx1)
             x2 = min(frame.shape[1], rect[2] + padx2)
 
-            results.append(
-                [
-                    frame[y1:y2, x1:x2],
-                    (y1, y2, x1, x2),
-                ]
-            )
+            results.append([x1, y1, x2, y2])
 
-        boxes = np.array(
-            [
-                [x1, y1, x2, y2]
-                for _, (y1, y2, x1, x2) in results
-            ]
-        )
+        boxes = np.asarray(results)
 
         if not inference.args.nosmooth:
-            boxes = inference.get_smoothened_boxes(
-                boxes,
-                T=5,
-            )
+            boxes = inference.get_smoothened_boxes(boxes, T=5)
 
         return [
             [
                 frame[y1:y2, x1:x2],
                 (y1, y2, x1, x2),
             ]
-            for frame, (x1, y1, x2, y2) in zip(
-                images,
-                boxes,
-            )
+            for frame, (x1, y1, x2, y2) in zip(images, boxes)
         ]
 
     inference.face_detect = cached_face_detect
-
-
-def configure_task(inference, task: dict[str, Any], checkpoint: Path):
-    inference.args = inference.parser.parse_args(
-        [
-            "--checkpoint_path",
-            str(checkpoint),
-            "--face",
-            str(task["looped"]),
-            "--audio",
-            str(task["audio"]),
-            "--outfile",
-            str(task["building_output"]),
-            "--pads",
-            "0",
-            "20",
-            "0",
-            "0",
-            "--nosmooth",
-        ]
-    )
-
-    inference.args.img_size = 96
 
 
 def process_task(
     inference,
     task: dict[str, Any],
     checkpoint: Path,
-    task_number: int,
-    total_tasks: int,
+    index: int,
+    total: int,
 ) -> None:
+    import subprocess
+
     print(
-        f"\n{'=' * 60}\n"
-        f"LIP-SYNC TASK {task_number}/{total_tasks}\n"
-        f"Speaker: {task['speaker']}\n"
-        f"{'=' * 60}",
+        f"\n[LIP-SYNC {index}/{total}] {task['speaker']}",
         flush=True,
     )
 
     prepare_video(task)
 
     audio_path = Path(task["audio"])
-
     if not audio_path.is_file():
-        raise FileNotFoundError(
-            f"Audio file not found: {audio_path}"
-        )
+        raise FileNotFoundError(audio_path)
 
-    configure_task(
-        inference,
-        task,
-        checkpoint,
-    )
+    inference.args = inference.parser.parse_args([
+        "--checkpoint_path", str(checkpoint),
+        "--face", str(task["looped"]),
+        "--audio", str(audio_path),
+        "--outfile", str(task["building_output"]),
+        "--pads", "0", "20", "0", "0",
+        "--nosmooth",
+    ])
+    inference.args.img_size = 96
 
     result_video = TEMP / "result.avi"
-    result_video.unlink(missing_ok=True)
-
     output = Path(task["building_output"])
-    output.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+
+    result_video.unlink(missing_ok=True)
     output.unlink(missing_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
 
     try:
         inference.main()
 
-        if not result_video.is_file():
-            raise RuntimeError(
-                "Wav2Lip did not generate temp/result.avi"
-            )
-
-        if result_video.stat().st_size == 0:
-            raise RuntimeError(
-                "Wav2Lip generated an empty result.avi"
-            )
-
-        print(
-            f"[Wav2Lip] Muxing audio for task "
-            f"{task_number}/{total_tasks}",
-            flush=True,
-        )
-
-        run_command(
-            [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(result_video),
-                "-i",
-                str(audio_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "18",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                str(output),
-            ],
-            f"Finalizing task {task_number}",
-        )
-
         if not output.is_file() or output.stat().st_size == 0:
             raise RuntimeError(
-                f"Final lip-sync output is missing or empty: {output}"
+                f"Wav2Lip did not create a valid output: {output}"
             )
 
         print(
-            f"[COMPLETE] {task_number}/{total_tasks}",
+            f"[LIP-SYNC COMPLETE] {index}/{total}",
             flush=True,
         )
 
@@ -379,55 +217,31 @@ def process_task(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--manifest",
-        required=True,
-    )
-
-    parser.add_argument(
-        "--checkpoint",
-        required=True,
-    )
-
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--checkpoint", required=True)
     args = parser.parse_args()
 
     manifest = Path(args.manifest)
     checkpoint = Path(args.checkpoint)
 
-    if not manifest.is_file():
-        raise FileNotFoundError(
-            f"Batch manifest not found: {manifest}"
-        )
-
-    tasks = json.loads(
-        manifest.read_text(encoding="utf-8")
-    )
+    tasks = json.loads(manifest.read_text(encoding="utf-8"))
 
     if not isinstance(tasks, list):
-        raise ValueError(
-            "Batch manifest must contain a JSON list."
-        )
+        raise ValueError("Manifest must contain a JSON list.")
 
     if not tasks:
         print("[Wav2Lip] No pending tasks.")
         return
 
-    TEMP.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    TEMP.mkdir(parents=True, exist_ok=True)
 
-    inference = load_wav2lip_module(checkpoint)
+    inference = load_inference(checkpoint)
 
-    # Reuse one model and one face detector for all pending turns.
     install_model_cache(inference)
     install_face_detector_cache(inference)
 
-    total = len(tasks)
-
     print(
-        f"\n[Wav2Lip] Starting persistent batch: {total} tasks",
+        f"[Wav2Lip] Persistent batch started: {len(tasks)} tasks",
         flush=True,
     )
 
@@ -437,22 +251,14 @@ def main() -> None:
             task,
             checkpoint,
             index,
-            total,
+            len(tasks),
         )
 
     print(
-        f"\n[Wav2Lip] ALL {total} TASKS COMPLETED",
+        f"[Wav2Lip] All {len(tasks)} tasks completed.",
         flush=True,
     )
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(
-            f"\n[FATAL Wav2Lip batch error] {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-        raise
+    main()
