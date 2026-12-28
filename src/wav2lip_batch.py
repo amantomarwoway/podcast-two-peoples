@@ -27,8 +27,8 @@ FPS = 25
 # Extra bottom padding can shift the generated mouth placement downward.
 PADS = (0, 0, 0, 0)
 
-# Version 3 invalidates all previously cached padded face coordinates.
-FACE_CACHE_VERSION = 3
+# Version 4 invalidates previous single-face coordinate caches.
+FACE_CACHE_VERSION = 4
 
 FACE_CROP_SIZE = 96
 
@@ -209,7 +209,8 @@ def _face_cache_identity(
         (
             f"v={FACE_CACHE_VERSION}|video={video_hash}|"
             f"detector={detector_hash}|size={WIDTH}x{HEIGHT}|"
-            f"fps={FPS}|pads={PADS}"
+            f"fps={FPS}|pads={PADS}|"
+            "selection=two-highest-confidence-horizontal-v1"
         ).encode("utf-8")
     ).hexdigest()
 
@@ -295,7 +296,28 @@ def _detect_source_boxes(
     video_path: Path,
     speaker: str,
 ) -> list[tuple[int, int, int, int]]:
-    """Run SFD once over each frame of one normalized source clip."""
+    """
+    Detect all faces in every frame and select the correct speaker.
+
+    Fixed layout:
+        Tarun = left face.
+        Rohan = right face.
+
+    The SFD detector returns all face detections. This function
+    selects the two highest-confidence faces and then chooses
+    the correct face by horizontal position.
+    """
+
+    if speaker not in ("rohan", "tarun"):
+        raise ValueError(
+            f"Unsupported speaker for face selection: {speaker}"
+        )
+
+    target_side = (
+        "right"
+        if speaker == "rohan"
+        else "left"
+    )
 
     capture = cv2.VideoCapture(str(video_path))
 
@@ -330,12 +352,18 @@ def _detect_source_boxes(
                 len(batch) - offset,
             )
 
+            frames = np.asarray(
+                batch[offset:offset + size]
+            )
+
+            # FaceAlignment normally converts BGR to RGB
+            # before invoking its SFD detector.
+            rgb_frames = frames[..., ::-1].copy()
+
             try:
                 predictions = (
-                    detector.get_detections_for_batch(
-                        np.asarray(
-                            batch[offset:offset + size]
-                        )
+                    detector.face_detector.detect_from_batch(
+                        rgb_frames
                     )
                 )
 
@@ -363,43 +391,141 @@ def _detect_source_boxes(
 
             if len(predictions) != size:
                 raise RuntimeError(
-                    f"SFD returned {len(predictions)} boxes "
-                    f"for {size} frames."
+                    f"SFD returned {len(predictions)} "
+                    f"frame results for {size} frames."
                 )
 
-            for rect, frame in zip(
-                predictions,
-                batch[offset:offset + size],
+            batch_start_frame = len(boxes)
+
+            for frame_index, (detections, frame) in enumerate(
+                zip(
+                    predictions,
+                    frames,
+                )
             ):
 
-                if rect is None:
-                    raise ValueError(
-                        f"Face not detected in {speaker} "
-                        "source frame. The source clip must "
-                        "keep the speaker's face visible."
-                    )
-
-                y1 = max(
-                    0,
-                    int(rect[1]) - pady1,
+                frame_number = (
+                    batch_start_frame + frame_index + 1
                 )
 
-                y2 = min(
-                    frame.shape[0],
-                    int(rect[3]) + pady2,
+                if detections is None or len(detections) < 2:
+                    raise ValueError(
+                        f"Expected two visible faces in "
+                        f"{speaker} source frame {frame_number}, "
+                        f"but detected "
+                        f"{0 if detections is None else len(detections)}. "
+                        "Refusing to apply lipsync to an "
+                        "unverified face."
+                    )
+
+                valid_detections = []
+
+                for detection in detections:
+
+                    if len(detection) < 5:
+                        continue
+
+                    try:
+                        x1, y1, x2, y2 = (
+                            float(value)
+                            for value in detection[:4]
+                        )
+
+                        confidence = float(detection[4])
+
+                    except (
+                        TypeError,
+                        ValueError,
+                    ):
+                        continue
+
+                    x1 = max(
+                        0,
+                        min(frame.shape[1], int(round(x1))),
+                    )
+
+                    y1 = max(
+                        0,
+                        min(frame.shape[0], int(round(y1))),
+                    )
+
+                    x2 = max(
+                        0,
+                        min(frame.shape[1], int(round(x2))),
+                    )
+
+                    y2 = max(
+                        0,
+                        min(frame.shape[0], int(round(y2))),
+                    )
+
+                    if (
+                        x2 <= x1
+                        or y2 <= y1
+                        or confidence <= 0.5
+                    ):
+                        continue
+
+                    valid_detections.append({
+                        "x1": x1,
+                        "y1": y1,
+                        "x2": x2,
+                        "y2": y2,
+                        "confidence": confidence,
+                        "center_x": (x1 + x2) / 2.0,
+                    })
+
+                if len(valid_detections) < 2:
+                    raise ValueError(
+                        f"Only {len(valid_detections)} valid faces "
+                        f"found in {speaker} frame {frame_number}. "
+                        "Refusing to select an unverified face."
+                    )
+
+                # Ignore weaker extra detections.
+                strongest_faces = sorted(
+                    valid_detections,
+                    key=lambda item: item["confidence"],
+                    reverse=True,
+                )[:2]
+
+                # The confirmed fixed layout determines identity.
+                strongest_faces.sort(
+                    key=lambda item: item["center_x"]
+                )
+
+                selected = (
+                    strongest_faces[1]
+                    if target_side == "right"
+                    else strongest_faces[0]
                 )
 
                 x1 = max(
                     0,
-                    int(rect[0]) - padx1,
+                    selected["x1"] - padx1,
                 )
 
                 x2 = min(
                     frame.shape[1],
-                    int(rect[2]) + padx2,
+                    selected["x2"] + padx2,
                 )
 
-                box = (y1, y2, x1, x2)
+                y1 = max(
+                    0,
+                    selected["y1"] - pady1,
+                )
+
+                y2 = min(
+                    frame.shape[0],
+                    selected["y2"] + pady2,
+                )
+
+                box = (
+                    y1,
+                    y2,
+                    x1,
+                    x2,
+                )
 
                 if not _valid_box(
                     box,
@@ -407,7 +533,9 @@ def _detect_source_boxes(
                     frame.shape[0],
                 ):
                     raise ValueError(
-                        f"Invalid face box for {speaker}: {box}"
+                        f"Invalid selected {target_side} face "
+                        f"for {speaker}, frame {frame_number}: "
+                        f"{box}"
                     )
 
                 boxes.append(box)
@@ -440,8 +568,14 @@ def _detect_source_boxes(
     if frame_count == 0 or len(boxes) != frame_count:
         raise RuntimeError(
             f"Face detection count mismatch for {speaker}: "
-            f"{len(boxes)} boxes / {frame_count} frames"
+            f"{len(boxes)} selected boxes / "
+            f"{frame_count} source frames"
         )
+
+    log(
+        f"[face-cache] Selected {target_side} face "
+        f"for {speaker}: {len(boxes)} frames"
+    )
 
     return boxes
 
