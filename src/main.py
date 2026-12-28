@@ -537,6 +537,12 @@ def lipsync_signature(
         else TARUN_VIDEO
     )
 
+    target_face_side = (
+        "right"
+        if speaker == "rohan"
+        else "left"
+    )
+
     return signature({
         "cache_version": CACHE_VERSION,
         "kind": "wav2lip",
@@ -549,7 +555,9 @@ def lipsync_signature(
         "fps": FPS,
         "width": WIDTH,
         "height": HEIGHT,
-        "pads": [0, 20, 0, 0],
+        "pads": [0, 0, 0, 0],
+        "target_face_side": target_face_side,
+        "face_selection": "two-highest-confidence-horizontal-v1",
         "nosmooth": True,
     })
 
