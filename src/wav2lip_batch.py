@@ -22,8 +22,14 @@ WAV2LIP_DIR = ROOT / "Wav2Lip"
 WIDTH = 1280
 HEIGHT = 720
 FPS = 25
-PADS = (0, 20, 0, 0)
-FACE_CACHE_VERSION = 2
+
+# Do not extend the detected face box below the chin.
+# Extra bottom padding can shift the generated mouth placement downward.
+PADS = (0, 0, 0, 0)
+
+# Version 3 invalidates all previously cached padded face coordinates.
+FACE_CACHE_VERSION = 3
+
 FACE_CROP_SIZE = 96
 
 _HASH_CACHE: dict[str, str] = {}
@@ -712,7 +718,7 @@ def process_task(
             str(output),
             "--pads",
             "0",
-            "20",
+            "0",
             "0",
             "0",
             "--nosmooth",
