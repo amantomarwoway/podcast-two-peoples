@@ -38,24 +38,13 @@ jobs:
             podcast-media-${{ runner.os }}-${{ github.ref_name }}-
             podcast-media-${{ runner.os }}-
 
-      - name: Install system packages and sticker fonts
+      - name: Install system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             ffmpeg \
             espeak-ng \
-            libsndfile1 \
-            fonts-montserrat \
-            fonts-noto-core \
-            fontconfig
-
-          sudo fc-cache -f
-
-          echo "Checking Montserrat font..."
-          fc-match "Montserrat:style=ExtraBold"
-
-          echo "Checking Devanagari font..."
-          fc-match "Noto Sans Devanagari:style=Bold"
+            libsndfile1
 
       - name: Install PyTorch
         run: |
@@ -82,40 +71,13 @@ jobs:
           print("Compatibility check passed.")
           PY
 
-      - name: Verify visual-effects dependencies and fonts
+      - name: Verify OpenCV dependency
         run: |
           python - <<'PY'
           import cv2
-          import PIL
-          from PIL import ImageFont
-          import subprocess
 
           print(f"OpenCV: {cv2.__version__}")
-          print(f"Pillow: {PIL.__version__}")
-
-          checks = [
-              "Montserrat:style=ExtraBold",
-              "Noto Sans Devanagari:style=Bold",
-          ]
-
-          for query in checks:
-              result = subprocess.run(
-                  ["fc-match", "-f", "%{file}", query],
-                  capture_output=True,
-                  text=True,
-                  check=True,
-              )
-
-              font_path = result.stdout.strip()
-
-              if not font_path:
-                  raise SystemExit(f"Font not found: {query}")
-
-              print(f"{query}: {font_path}")
-
-              ImageFont.truetype(font_path, 32)
-
-          print("Visual-effects dependency check passed.")
+          print("OpenCV dependency check passed.")
           PY
 
       - name: Download Wav2Lip source
