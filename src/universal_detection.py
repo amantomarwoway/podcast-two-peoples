@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from typing import Any
@@ -17,6 +18,25 @@ class UniversalFaceDetector:
     MODEL_NAME = "yolov8s-worldv2.pt"
     CONFIDENCE = 0.20
 
+    PROMPTS = (
+        "human face",
+        "person's face",
+        "cartoon face",
+        "animated character face",
+    )
+
+    @classmethod
+    def cache_identity(cls) -> dict[str, Any]:
+        """
+        Return the configuration that affects face detections.
+        Used by the persistent face-coordinate cache.
+        """
+        return {
+            "model": cls.MODEL_NAME,
+            "confidence": cls.CONFIDENCE,
+            "prompts": list(cls.PROMPTS),
+        }
+
     def __init__(self, device: str = "cpu"):
         self.device = device
         self.model = None
@@ -33,15 +53,7 @@ class UniversalFaceDetector:
             ) from exc
 
         self.model = YOLOWorld(self.MODEL_NAME)
-
-        # These are open-vocabulary object prompts, not a
-        # dedicated face-classification model.
-        self.model.set_classes([
-            "human face",
-            "person's face",
-            "cartoon face",
-            "animated character face",
-        ])
+        self.model.set_classes(list(self.PROMPTS))
 
     def detect(self, frame: np.ndarray) -> list[dict[str, Any]]:
         if frame is None or frame.size == 0:
@@ -76,12 +88,13 @@ class UniversalFaceDetector:
             y1 = max(0, min(height, y1))
             y2 = max(0, min(height, y2))
 
-            confidence = float(item.conf[0].cpu().item())
+            confidence = float(
+                item.conf[0].cpu().item()
+            )
 
             if x2 <= x1 or y2 <= y1:
                 continue
 
-            # Reject extremely small or implausibly large boxes.
             box_width = x2 - x1
             box_height = y2 - y1
 
