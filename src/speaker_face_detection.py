@@ -1,7 +1,5 @@
-
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import cv2
@@ -9,196 +7,171 @@ import numpy as np
 
 
 KEYFRAME_INTERVAL = 10
-MIN_SFD_CONFIDENCE = 0.50
-DUPLICATE_IOU_THRESHOLD = 0.50
-MAX_TRACK_AGE = 12
-MIN_TRACK_POINTS = 5
+MIN_CONFIDENCE = 0.50
+MAX_TRACKS = 4
+TRACK_POINTS = 30
+
+# New detection/tracking algorithm version.
+ALGORITHM_VERSION = "sfd-universal-klt-mouth-motion-v1"
 
 
-def _valid_detection(item: dict, width: int, height: int):
-    try:
-        x1 = max(0, min(width, int(round(item["x1"]))))
-        y1 = max(0, min(height, int(round(item["y1"]))))
-        x2 = max(0, min(width, int(round(item["x2"]))))
-        y2 = max(0, min(height, int(round(item["y2"]))))
-        confidence = float(item.get("confidence", 0.0))
-    except (KeyError, TypeError, ValueError):
-        return None
+def _valid_box(box, width, height) -> bool:
+    if not isinstance(box, (tuple, list)) or len(box) != 4:
+        return False
 
-    if x2 <= x1 or y2 <= y1:
-        return None
+    y1, y2, x1, x2 = [int(v) for v in box]
 
-    return {
-        "x1": x1,
-        "y1": y1,
-        "x2": x2,
-        "y2": y2,
-        "confidence": confidence,
-    }
-
-
-def _iou(a: dict, b: dict) -> float:
-    left = max(a["x1"], b["x1"])
-    top = max(a["y1"], b["y1"])
-    right = min(a["x2"], b["x2"])
-    bottom = min(a["y2"], b["y2"])
-
-    intersection = max(0, right - left) * max(0, bottom - top)
-
-    area_a = (
-        (a["x2"] - a["x1"])
-        * (a["y2"] - a["y1"])
+    return (
+        0 <= y1 < y2 <= height
+        and 0 <= x1 < x2 <= width
     )
 
-    area_b = (
-        (b["x2"] - b["x1"])
-        * (b["y2"] - b["y1"])
-    )
+
+def _iou(a, b) -> float:
+    ay1, ay2, ax1, ax2 = a
+    by1, by2, bx1, bx2 = b
+
+    x1 = max(ax1, bx1)
+    y1 = max(ay1, by1)
+    x2 = min(ax2, bx2)
+    y2 = min(ay2, by2)
+
+    intersection = max(0, x2 - x1) * max(0, y2 - y1)
+
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
 
     union = area_a + area_b - intersection
 
-    return intersection / union if union > 0 else 0.0
+    return intersection / union if union else 0.0
 
 
-def _remove_duplicates(detections: list[dict]) -> list[dict]:
-    """Keep the stronger detection when two models detect the same face."""
-
+def _nms(detections, threshold=0.45):
     ordered = sorted(
         detections,
-        key=lambda item: item["confidence"],
+        key=lambda d: d["confidence"],
         reverse=True,
     )
 
     kept = []
 
     for candidate in ordered:
-        duplicate = any(
-            _iou(candidate, existing) >= DUPLICATE_IOU_THRESHOLD
-            for existing in kept
+        box = (
+            candidate["y1"],
+            candidate["y2"],
+            candidate["x1"],
+            candidate["x2"],
         )
 
-        if not duplicate:
-            kept.append(candidate)
+        if any(
+            _iou(
+                box,
+                (
+                    other["y1"],
+                    other["y2"],
+                    other["x1"],
+                    other["x2"],
+                ),
+            ) > threshold
+            for other in kept
+        ):
+            continue
+
+        kept.append(candidate)
 
     return kept
 
 
-def _sfd_detections(detector, frame: np.ndarray) -> list[dict]:
+def _sfd_detect(detector, frame):
     rgb = frame[..., ::-1].copy()
 
     predictions = detector.face_detector.detect_from_batch(
-        np.asarray([rgb])
+        np.expand_dims(rgb, axis=0)
     )
 
-    if not predictions or predictions[0] is None:
+    if not predictions:
+        return []
+
+    raw = predictions[0]
+
+    if raw is None:
         return []
 
     height, width = frame.shape[:2]
-    output = []
+    detections = []
 
-    for detection in predictions[0]:
-        if len(detection) < 5:
+    for item in raw:
+        if len(item) < 5:
             continue
 
         try:
-            x1, y1, x2, y2 = (
-                float(value) for value in detection[:4]
-            )
-            confidence = float(detection[4])
+            x1, y1, x2, y2 = [
+                float(v) for v in item[:4]
+            ]
+            confidence = float(item[4])
         except (TypeError, ValueError):
             continue
 
-        if confidence < MIN_SFD_CONFIDENCE:
+        x1 = max(0, min(width, int(round(x1))))
+        x2 = max(0, min(width, int(round(x2))))
+        y1 = max(0, min(height, int(round(y1))))
+        y2 = max(0, min(height, int(round(y2))))
+
+        if confidence < MIN_CONFIDENCE:
             continue
 
-        item = _valid_detection({
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        detections.append({
             "x1": x1,
             "y1": y1,
             "x2": x2,
             "y2": y2,
             "confidence": confidence,
-        }, width, height)
+            "source": "sfd",
+        })
 
-        if item is not None:
-            output.append(item)
-
-    return output
+    return detections
 
 
-def _universal_detections(
-    universal_detector,
-    frame: np.ndarray,
-) -> list[dict]:
-    if universal_detector is None:
-        return []
-
-    height, width = frame.shape[:2]
-    output = []
-
-    for detection in universal_detector.detect(frame):
-        item = _valid_detection(
-            detection,
-            width,
-            height,
-        )
-
-        if item is not None:
-            output.append(item)
-
-    return output
-
-
-def _new_track(track_id: int, detection: dict, gray: np.ndarray):
-    track = {
-        "id": track_id,
-        "box": dict(detection),
-        "points": None,
-        "age": 0,
-        "history": [],
-        "motion_score": 0.0,
-        "motion_samples": 0,
-        "previous_mouth": None,
-    }
-
-    _refresh_points(track, gray)
-    return track
-
-
-def _refresh_points(track: dict, gray: np.ndarray) -> None:
-    box = track["box"]
-
-    height, width = gray.shape[:2]
-
-    mask = np.zeros((height, width), dtype=np.uint8)
-
-    x1 = max(0, box["x1"])
-    y1 = max(0, box["y1"])
-    x2 = min(width, box["x2"])
-    y2 = min(height, box["y2"])
-
-    if x2 <= x1 or y2 <= y1:
-        track["points"] = None
-        return
-
-    mask[y1:y2, x1:x2] = 255
-
-    track["points"] = cv2.goodFeaturesToTrack(
-        gray,
-        maxCorners=35,
-        qualityLevel=0.01,
-        minDistance=4,
-        mask=mask,
-        blockSize=5,
+def _to_box(detection):
+    return (
+        int(detection["y1"]),
+        int(detection["y2"]),
+        int(detection["x1"]),
+        int(detection["x2"]),
     )
 
 
-def _track_box(track: dict, previous_gray, current_gray) -> None:
-    points = track["points"]
+def _points_for_box(gray, box):
+    y1, y2, x1, x2 = box
 
-    if points is None or len(points) < MIN_TRACK_POINTS:
-        _refresh_points(track, current_gray)
-        track["age"] += 1
-        return
+    roi = gray[y1:y2, x1:x2]
+
+    if roi.size == 0:
+        return None
+
+    points = cv2.goodFeaturesToTrack(
+        roi,
+        maxCorners=TRACK_POINTS,
+        qualityLevel=0.01,
+        minDistance=5,
+        blockSize=5,
+    )
+
+    if points is None:
+        return None
+
+    points[:, 0, 0] += x1
+    points[:, 0, 1] += y1
+
+    return points.astype(np.float32)
+
+
+def _track_box(previous_gray, current_gray, box, points):
+    if points is None or len(points) < 4:
+        return None, None
 
     next_points, status, _ = cv2.calcOpticalFlowPyrLK(
         previous_gray,
@@ -208,184 +181,167 @@ def _track_box(track: dict, previous_gray, current_gray) -> None:
         winSize=(21, 21),
         maxLevel=3,
         criteria=(
-            cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
-            20,
-            0.03,
+            cv2.TERM_CRITERIA_EPS
+            | cv2.TERM_CRITERIA_COUNT,
+            30,
+            0.01,
         ),
     )
 
     if next_points is None or status is None:
-        track["points"] = None
-        track["age"] += 1
-        return
+        return None, None
 
-    good = status.reshape(-1) == 1
+    good_old = points[status.reshape(-1) == 1]
+    good_new = next_points[status.reshape(-1) == 1]
 
-    old = points.reshape(-1, 2)[good]
-    new = next_points.reshape(-1, 2)[good]
+    if len(good_new) < 4:
+        return None, None
 
-    if len(new) < MIN_TRACK_POINTS:
-        track["points"] = None
-        track["age"] += 1
-        return
+    displacement = np.median(
+        good_new - good_old,
+        axis=0,
+    ).reshape(2)
 
-    displacement = np.median(new - old, axis=0)
+    dx, dy = [int(round(float(v))) for v in displacement]
 
-    dx = int(round(float(displacement[0])))
-    dy = int(round(float(displacement[1])))
-
-    box = track["box"]
-
-    box["x1"] += dx
-    box["x2"] += dx
-    box["y1"] += dy
-    box["y2"] += dy
-
+    y1, y2, x1, x2 = box
     height, width = current_gray.shape[:2]
 
-    box["x1"] = max(0, min(width, box["x1"]))
-    box["x2"] = max(0, min(width, box["x2"]))
-    box["y1"] = max(0, min(height, box["y1"]))
-    box["y2"] = max(0, min(height, box["y2"]))
-
-    track["points"] = new.reshape(-1, 1, 2).astype(np.float32)
-    track["age"] += 1
-
-
-def _associate_detections(
-    tracks: list[dict],
-    detections: list[dict],
-    gray: np.ndarray,
-) -> list[dict]:
-    unmatched = set(range(len(detections)))
-
-    for track in tracks:
-        if not unmatched:
-            break
-
-        best_index = None
-        best_score = -1.0
-
-        for index in unmatched:
-            candidate = detections[index]
-            overlap = _iou(track["box"], candidate)
-
-            a = track["box"]
-            center_a = (
-                (a["x1"] + a["x2"]) / 2,
-                (a["y1"] + a["y2"]) / 2,
-            )
-
-            center_b = (
-                (candidate["x1"] + candidate["x2"]) / 2,
-                (candidate["y1"] + candidate["y2"]) / 2,
-            )
-
-            distance = float(np.hypot(
-                center_a[0] - center_b[0],
-                center_a[1] - center_b[1],
-            ))
-
-            scale = max(
-                1.0,
-                (a["x2"] - a["x1"]) * 0.5,
-                (a["y2"] - a["y1"]) * 0.5,
-            )
-
-            proximity = max(0.0, 1.0 - distance / (scale * 2.5))
-            score = overlap * 0.75 + proximity * 0.25
-
-            if score > best_score:
-                best_score = score
-                best_index = index
-
-        if best_index is not None and best_score >= 0.20:
-            track["box"] = dict(detections[best_index])
-            track["age"] = 0
-            _refresh_points(track, gray)
-            unmatched.remove(best_index)
-
-    next_id = max(
-        (track["id"] for track in tracks),
-        default=-1,
-    ) + 1
-
-    for index in sorted(unmatched):
-        tracks.append(
-            _new_track(
-                next_id,
-                detections[index],
-                gray,
-            )
-        )
-        next_id += 1
-
-    return [
-        track
-        for track in tracks
-        if track["age"] <= MAX_TRACK_AGE
-    ]
-
-
-def _mouth_motion(track: dict, gray: np.ndarray) -> None:
-    box = track["box"]
-
-    width = box["x2"] - box["x1"]
-    height = box["y2"] - box["y1"]
-
-    if width < 12 or height < 12:
-        return
-
-    x1 = box["x1"] + int(width * 0.18)
-    x2 = box["x1"] + int(width * 0.82)
-    y1 = box["y1"] + int(height * 0.58)
-    y2 = box["y1"] + int(height * 0.92)
-
-    mouth = gray[y1:y2, x1:x2]
-
-    if mouth.size == 0:
-        return
-
-    mouth = cv2.resize(
-        mouth,
-        (32, 16),
-        interpolation=cv2.INTER_AREA,
+    updated = (
+        max(0, min(height, y1 + dy)),
+        max(0, min(height, y2 + dy)),
+        max(0, min(width, x1 + dx)),
+        max(0, min(width, x2 + dx)),
     )
 
-    previous = track["previous_mouth"]
+    if not _valid_box(updated, width, height):
+        return None, None
 
-    if previous is not None:
-        difference = cv2.absdiff(mouth, previous)
-        track["motion_score"] += float(np.mean(difference))
-        track["motion_samples"] += 1
+    return updated, good_new.reshape(-1, 1, 2).astype(np.float32)
 
-    track["previous_mouth"] = mouth
+
+def _mouth_motion_score(previous_gray, current_gray, box):
+    """
+    Compare lower-face temporal change against upper-face change.
+    This is a heuristic, not a guaranteed speech recognizer.
+    """
+
+    y1, y2, x1, x2 = box
+
+    previous = previous_gray[y1:y2, x1:x2]
+    current = current_gray[y1:y2, x1:x2]
+
+    if previous.size == 0 or current.size == 0:
+        return 0.0
+
+    if previous.shape != current.shape:
+        return 0.0
+
+    height = current.shape[0]
+
+    if height < 20:
+        return 0.0
+
+    previous = cv2.resize(previous, (64, 64))
+    current = cv2.resize(current, (64, 64))
+
+    difference = cv2.absdiff(previous, current).astype(np.float32)
+
+    upper_motion = float(np.mean(difference[:36, :]))
+    lower_motion = float(np.mean(difference[36:, :]))
+
+    # Mouth/lower-face movement relative to general head movement.
+    return max(0.0, lower_motion - upper_motion * 0.65)
+
+
+def _match_detections(tracks, detections, gray, frame_index):
+    height, width = gray.shape[:2]
+    unmatched = set(range(len(detections)))
+
+    # Match strongest IoU first.
+    candidates = []
+
+    for track_index, track in enumerate(tracks):
+        if track["box"] is None:
+            continue
+
+        for detection_index, detection in enumerate(detections):
+            overlap = _iou(
+                track["box"],
+                _to_box(detection),
+            )
+
+            if overlap > 0.10:
+                candidates.append(
+                    (overlap, track_index, detection_index)
+                )
+
+    candidates.sort(reverse=True)
+
+    matched_tracks = set()
+
+    for _, track_index, detection_index in candidates:
+        if track_index in matched_tracks:
+            continue
+
+        if detection_index not in unmatched:
+            continue
+
+        box = _to_box(detections[detection_index])
+
+        track = tracks[track_index]
+        track["box"] = box
+        track["points"] = _points_for_box(gray, box)
+        track["history"][frame_index] = box
+
+        matched_tracks.add(track_index)
+        unmatched.remove(detection_index)
+
+    for detection_index in sorted(unmatched):
+        if len(tracks) >= MAX_TRACKS:
+            break
+
+        box = _to_box(detections[detection_index])
+
+        if not _valid_box(box, width, height):
+            continue
+
+        tracks.append({
+            "box": box,
+            "points": _points_for_box(gray, box),
+            "history": [None] * frame_index + [box],
+            "score": 0.0,
+            "score_samples": 0,
+        })
 
 
 def detect_speaker_boxes(
+    video_path,
     sfd_detector,
-    video_path: Path,
-    speaker: str,
     universal_detector_factory,
-    pads: tuple[int, int, int, int] = (0, 0, 0, 0),
-) -> list[tuple[int, int, int, int] | None]:
+    pads=(0, 0, 0, 0),
+):
     """
-    Detect on every 10th frame.
-    Track between keyframes.
-    Use Universal only when SFD returns fewer than two faces.
-    Select the most active mouth track, not a fixed screen side.
+    Returns one frame-aligned list of (y1,y2,x1,x2) boxes or None.
+
+    SFD runs every 10th frame.
+    Universal runs only when SFD finds fewer than two valid faces.
+    KLT tracks faces between keyframes.
     """
 
     capture = cv2.VideoCapture(str(video_path))
 
     if not capture.isOpened():
-        raise RuntimeError(f"Cannot open source video: {video_path}")
+        raise RuntimeError(
+            f"Cannot open video for face detection: {video_path}"
+        )
 
     universal_detector = None
-    tracks: list[dict] = []
+    tracks = []
     previous_gray = None
-    output_by_track: dict[int, list] = {}
     frame_count = 0
+
+    pady1, pady2, padx1, padx2 = pads
 
     try:
         while True:
@@ -394,125 +350,178 @@ def detect_speaker_boxes(
             if not ok:
                 break
 
-            frame_count += 1
+            height, width = frame.shape[:2]
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-            if previous_gray is not None:
-                for track in tracks:
-                    _track_box(track, previous_gray, gray)
+            # Keep every track history aligned to the current frame.
+            for track in tracks:
+                track["history"].append(None)
 
-            if (frame_count - 1) % KEYFRAME_INTERVAL == 0:
-                sfd = _sfd_detections(sfd_detector, frame)
+            keyframe = (
+                frame_count % KEYFRAME_INTERVAL == 0
+                or previous_gray is None
+            )
 
-                if len(sfd) < 2:
+            if keyframe:
+                detections = _sfd_detect(
+                    sfd_detector,
+                    frame,
+                )
+
+                if len(detections) < 2:
                     if universal_detector is None:
-                        universal_detector = universal_detector_factory()
+                        universal_detector = (
+                            universal_detector_factory()
+                        )
 
-                    fallback = _universal_detections(
-                        universal_detector,
-                        frame,
-                    )
+                    fallback = universal_detector.detect(frame)
 
-                    detections = _remove_duplicates(
-                        sfd + fallback
+                    detections = _nms(
+                        detections + fallback
                     )
 
                     print(
-                        f"[face-detection] {speaker} "
-                        f"frame={frame_count}: SFD={len(sfd)}, "
-                        f"Universal={len(fallback)}",
+                        f"[face-detection] frame={frame_count} "
+                        f"SFD insufficient; universal fallback "
+                        f"returned {len(fallback)} candidates",
                         flush=True,
                     )
 
-                else:
-                    detections = sfd
-
-                tracks = _associate_detections(
+                _match_detections(
                     tracks,
                     detections,
                     gray,
+                    frame_count,
                 )
 
-            for track in tracks:
-                _mouth_motion(track, gray)
+            else:
+                for track in tracks:
+                    if track["box"] is None:
+                        continue
 
-                output_by_track.setdefault(
-                    track["id"],
-                    [],
-                )
+                    new_box, new_points = _track_box(
+                        previous_gray,
+                        gray,
+                        track["box"],
+                        track["points"],
+                    )
 
-                output_by_track[track["id"]].append(
-                    dict(track["box"])
-                )
+                    if new_box is None:
+                        track["box"] = None
+                        track["points"] = None
+                        continue
+
+                    track["box"] = new_box
+                    track["points"] = new_points
+                    track["history"][frame_count] = new_box
+
+            # Score lower-face temporal motion for each active track.
+            if previous_gray is not None:
+                for track in tracks:
+                    box = track["history"][frame_count]
+
+                    if box is None:
+                        continue
+
+                    score = _mouth_motion_score(
+                        previous_gray,
+                        gray,
+                        box,
+                    )
+
+                    track["score"] += score
+                    track["score_samples"] += 1
 
             previous_gray = gray
+            frame_count += 1
 
     finally:
         capture.release()
 
-    if frame_count == 0 or not tracks:
-        return [None] * frame_count
-
-    scored = []
-
-    for track in tracks:
-        samples = track["motion_samples"]
-
-        average_motion = (
-            track["motion_score"] / samples
-            if samples
-            else 0.0
+    if frame_count == 0:
+        raise RuntimeError(
+            f"No frames found in {video_path}"
         )
 
-        scored.append((average_motion, track))
+    if not tracks:
+        print(
+            f"[face-detection] No face tracks found: {video_path}",
+            flush=True,
+        )
+        return [None] * frame_count
 
-    scored.sort(
-        key=lambda item: item[0],
+    # Pad every track history to the exact video frame count.
+    for track in tracks:
+        track["history"] = (
+            track["history"][:frame_count]
+            + [None] * max(
+                0,
+                frame_count - len(track["history"]),
+            )
+        )
+
+    def average_score(track):
+        samples = track["score_samples"]
+
+        if samples <= 0:
+            return 0.0
+
+        return track["score"] / samples
+
+    ranked = sorted(
+        tracks,
+        key=average_score,
         reverse=True,
     )
 
-    selected_score, selected_track = scored[0]
+    selected = ranked[0]
 
-    if len(scored) > 1:
-        second_score = scored[1][0]
-        print(
-            f"[face-selection] {speaker}: "
-            f"top_motion={selected_score:.3f}, "
-            f"second_motion={second_score:.3f}",
-            flush=True,
-        )
-
-    selected_history = output_by_track.get(
-        selected_track["id"],
-        [],
+    best_score = average_score(selected)
+    second_score = (
+        average_score(ranked[1])
+        if len(ranked) > 1
+        else 0.0
     )
 
-    # The tracking history is aligned to processed frames.
-    # Missing entries are preserved as None rather than guessed.
-    boxes = []
+    margin = best_score - second_score
 
-    pady1, pady2, padx1, padx2 = pads
+    print(
+        "[speaker-selection] "
+        f"best_motion={best_score:.4f} "
+        f"second_motion={second_score:.4f} "
+        f"margin={margin:.4f} "
+        f"track_count={len(tracks)}",
+        flush=True,
+    )
 
-    for item in selected_history:
-        if item is None:
-            boxes.append(None)
+    # Do not silently choose a face if there is no usable tracking data.
+    if not any(box is not None for box in selected["history"]):
+        return [None] * frame_count
+
+    result = []
+
+    for box in selected["history"]:
+        if box is None:
+            result.append(None)
             continue
 
-        x1 = max(0, item["x1"] - padx1)
-        x2 = min(WIDTH_LIMIT, item["x2"] + padx2)
-        y1 = max(0, item["y1"] - pady1)
-        y2 = min(HEIGHT_LIMIT, item["y2"] + pady2)
+        y1, y2, x1, x2 = box
 
-        if x2 <= x1 or y2 <= y1:
-            boxes.append(None)
-        else:
-            boxes.append((y1, y2, x1, x2))
+        padded = (
+            max(0, y1 - pady1),
+            min(height, y2 + pady2),
+            max(0, x1 - padx1),
+            min(width, x2 + padx2),
+        )
 
-    if len(boxes) < frame_count:
-        boxes.extend([None] * (frame_count - len(boxes)))
+        result.append(
+            padded if _valid_box(padded, width, height) else None
+        )
 
-    return boxes[:frame_count]
+    if len(result) != frame_count:
+        raise RuntimeError(
+            "Internal tracking alignment error: "
+            f"{len(result)} boxes for {frame_count} frames."
+        )
 
-
-WIDTH_LIMIT = 1280
-HEIGHT_LIMIT = 720
+    return result
