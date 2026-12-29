@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -33,7 +35,7 @@ FPS = 25
 
 PADS = (0, 0, 0, 0)
 
-FACE_CACHE_VERSION = 5
+FACE_CACHE_VERSION = 6
 FACE_CROP_SIZE = 96
 
 _HASH_CACHE: dict[str, str] = {}
@@ -156,6 +158,175 @@ def normalize_source_video(
     return target
 
 
+def _patch_wav2lip_missing_face_passthrough(
+    inference_file: Path,
+) -> None:
+    """
+    Patch only the Wav2Lip output loop that writes generated faces.
+
+    The AST locates the exact loop, so both tab-indented and
+    space-indented upstream versions are supported.
+    """
+
+    source = inference_file.read_text(
+        encoding="utf-8"
+    )
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise RuntimeError(
+            "Cannot parse upstream Wav2Lip inference.py; "
+            "refusing to apply an unsafe patch."
+        ) from exc
+
+    target_loop = None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.For):
+            continue
+
+        target_names = []
+
+        if isinstance(node.target, (ast.Tuple, ast.List)):
+            target_names = [
+                item.id if isinstance(item, ast.Name) else None
+                for item in node.target.elts
+            ]
+
+        if target_names != ["p", "f", "c"]:
+            continue
+
+        call = node.iter
+
+        if not isinstance(call, ast.Call):
+            continue
+
+        if not isinstance(call.func, ast.Name):
+            continue
+
+        if call.func.id != "zip":
+            continue
+
+        argument_names = [
+            item.id if isinstance(item, ast.Name) else None
+            for item in call.args
+        ]
+
+        if argument_names == ["pred", "frames", "coords"]:
+            target_loop = node
+            break
+
+    if target_loop is None:
+        raise RuntimeError(
+            "Could not safely locate Wav2Lip output loop "
+            "for (p, f, c) in zip(pred, frames, coords). "
+            "Upstream inference.py may have changed."
+        )
+
+    first_statement = (
+        target_loop.body[0]
+        if target_loop.body
+        else None
+    )
+
+    already_patched = False
+
+    if isinstance(first_statement, ast.If):
+        test = first_statement.test
+
+        if (
+            isinstance(test, ast.Compare)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == "c"
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Is)
+            and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None
+        ):
+            has_original_write = any(
+                isinstance(item, ast.Call)
+                and isinstance(item.func, ast.Attribute)
+                and isinstance(item.func.value, ast.Name)
+                and item.func.value.id == "out"
+                and item.func.attr == "write"
+                for item in ast.walk(first_statement)
+            )
+
+            has_continue = any(
+                isinstance(item, ast.Continue)
+                for item in ast.walk(first_statement)
+            )
+
+            if has_original_write and has_continue:
+                already_patched = True
+            else:
+                raise RuntimeError(
+                    "A partial or incompatible None-coordinate "
+                    "patch already exists in inference.py."
+                )
+
+    if already_patched:
+        log(
+            "[Wav2Lip] Missing-face passthrough patch "
+            "already present."
+        )
+        return
+
+    lines = source.splitlines(keepends=True)
+
+    loop_line_index = target_loop.lineno - 1
+
+    if loop_line_index < 0 or loop_line_index >= len(lines):
+        raise RuntimeError(
+            "Invalid Wav2Lip output-loop line number."
+        )
+
+    line = lines[loop_line_index]
+
+    match = re.match(r"^[ \t]*", line)
+
+    indent = match.group(0) if match else ""
+
+    indent_unit = "\t" if "\t" in indent else "    "
+
+    inner_indent = indent + indent_unit
+    body_indent = inner_indent + indent_unit
+
+    patch = (
+        f"{inner_indent}if c is None:\n"
+        f"{body_indent}out.write(f)\n"
+        f"{body_indent}continue\n"
+    )
+
+    # Insert directly after the for-loop header.
+    lines.insert(
+        target_loop.lineno,
+        patch,
+    )
+
+    patched_source = "".join(lines)
+
+    try:
+        ast.parse(patched_source)
+    except SyntaxError as exc:
+        raise RuntimeError(
+            "Wav2Lip passthrough patch produced invalid Python; "
+            "the original inference.py was not overwritten."
+        ) from exc
+
+    inference_file.write_text(
+        patched_source,
+        encoding="utf-8",
+    )
+
+    log(
+        "[Wav2Lip] Missing-face passthrough patch installed "
+        "before inference import."
+    )
+
+
 def load_inference(checkpoint: Path):
     inference_file = WAV2LIP_DIR / "inference.py"
 
@@ -165,7 +336,15 @@ def load_inference(checkpoint: Path):
     if not checkpoint.is_file():
         raise FileNotFoundError(checkpoint)
 
-    sys.path.insert(0, str(WAV2LIP_DIR))
+    # Patch source before Python compiles/imports inference.py.
+    _patch_wav2lip_missing_face_passthrough(
+        inference_file
+    )
+
+    sys.path.insert(
+        0,
+        str(WAV2LIP_DIR),
+    )
 
     sys.argv = [
         str(inference_file),
@@ -180,56 +359,6 @@ def load_inference(checkpoint: Path):
     ]
 
     import inference
-
-    # Wav2Lip normally expects a valid face coordinate for every frame.
-    # When tracking has no valid face, our face detector returns None.
-    # In that case preserve the original frame instead of crashing.
-    source = inference_file.read_text(encoding="utf-8")
-
-    old_loop = """    for p, f, c in zip(pred, frames, coords):
-        y1, y2, x1, x2 = c
-        p = cv2.resize(p.astype(np.uint8), (x2 - x1, y2 - y1))
-        f[y1:y2, x1:x2] = p
-        out.write(f)
-"""
-
-    new_loop = """    for p, f, c in zip(pred, frames, coords):
-        if c is None:
-            out.write(f)
-            continue
-
-        y1, y2, x1, x2 = c
-        p = cv2.resize(p.astype(np.uint8), (x2 - x1, y2 - y1))
-        f[y1:y2, x1:x2] = p
-        out.write(f)
-"""
-
-    if new_loop not in source:
-        if old_loop not in source:
-            raise RuntimeError(
-                "Could not safely patch Wav2Lip inference output loop. "
-                "The upstream inference.py code has changed. "
-                "No unsafe automatic replacement was attempted."
-            )
-
-        source = source.replace(
-            old_loop,
-            new_loop,
-            1,
-        )
-
-        inference_file.write_text(
-            source,
-            encoding="utf-8",
-        )
-
-        log(
-            "[Wav2Lip] Missing-face passthrough patch installed."
-        )
-    else:
-        log(
-            "[Wav2Lip] Missing-face passthrough patch already present."
-        )
 
     return inference
 
@@ -262,13 +391,26 @@ def _face_cache_identity(
     video_hash = sha256_file(video_path)
     detector_hash = sha256_file(detector_path)
 
+    universal_identity = UniversalFaceDetector.cache_identity()
+
+    universal_encoded = json.dumps(
+        universal_identity,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+    universal_hash = hashlib.sha256(
+        universal_encoded.encode("utf-8")
+    ).hexdigest()
+
     identity = hashlib.sha256(
         (
             f"v={FACE_CACHE_VERSION}|video={video_hash}|"
             f"detector={detector_hash}|size={WIDTH}x{HEIGHT}|"
             f"fps={FPS}|pads={PADS}|"
             f"algorithm={ALGORITHM_VERSION}|"
-            "keyframe_interval=10"
+            f"keyframe_interval=10|"
+            f"universal={universal_hash}"
         ).encode("utf-8")
     ).hexdigest()
 
@@ -505,6 +647,9 @@ def load_face_coordinate_cache(
             "identity": identity,
             "video_sha256": video_hash,
             "detector_sha256": detector_hash,
+            "universal_detector": (
+                UniversalFaceDetector.cache_identity()
+            ),
             "algorithm": ALGORITHM_VERSION,
             "speaker": speaker,
             "width": WIDTH,
@@ -592,8 +737,6 @@ def install_cached_face_detect(
             box = boxes[source_frame_index]
 
             if box is None:
-                # Dummy crop keeps Wav2Lip's batch tensor dimensions
-                # consistent. The output loop writes the original frame.
                 results.append([
                     np.zeros(
                         (
@@ -913,7 +1056,6 @@ def main() -> None:
     original_sources = {}
     normalized_sources = {}
 
-    # Normalize every unique speaker source only once.
     for task in tasks:
         speaker = str(task["speaker"])
         source = Path(task["source_video"])
@@ -966,7 +1108,6 @@ def main() -> None:
         "96x96 crops cached."
     )
 
-    # Preserve exact dialogue/script order.
     for index, task in enumerate(
         tasks,
         start=1,
