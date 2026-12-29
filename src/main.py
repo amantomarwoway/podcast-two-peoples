@@ -56,7 +56,7 @@ CACHE_VERSION = "podcast-phased-cache-v6-dynamic-face-tracking"
 KOKORO_MODEL = "hexgrad/Kokoro-82M"
 WAV2LIP_MODEL = "wav2lip_gan"
 
-FACE_SELECTION_VERSION = "sfd-universal-klt-mouth-motion-v2"
+FACE_SELECTION_VERSION = "sfd-universal-template-klt-speaker-roi-v2"
 FACE_KEYFRAME_INTERVAL = 10
 
 VOICES = {
