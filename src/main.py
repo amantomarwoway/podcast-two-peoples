@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Two-speaker podcast renderer with phased TTS, lip-sync and visual effects."""
 
@@ -49,10 +50,14 @@ SAMPLE_RATE = 24000
 
 TRANSITION = 0.35
 
-# Bump version so previous start-from-zero lip-sync cache is not reused.
-CACHE_VERSION = "podcast-phased-cache-v5-offset-effects"
+# Invalidate older fixed-left/right face-selection cache entries.
+CACHE_VERSION = "podcast-phased-cache-v6-dynamic-face-tracking"
+
 KOKORO_MODEL = "hexgrad/Kokoro-82M"
 WAV2LIP_MODEL = "wav2lip_gan"
+
+FACE_SELECTION_VERSION = "sfd-universal-klt-mouth-motion-v1"
+FACE_KEYFRAME_INTERVAL = 10
 
 VOICES = {
     "rohan": {"voice": "hm_psi", "speed": 0.93},
@@ -531,12 +536,6 @@ def lipsync_signature(
         else TARUN_VIDEO
     )
 
-    target_face_side = (
-        "right"
-        if speaker == "rohan"
-        else "left"
-    )
-
     return signature({
         "cache_version": CACHE_VERSION,
         "kind": "wav2lip",
@@ -550,8 +549,8 @@ def lipsync_signature(
         "width": WIDTH,
         "height": HEIGHT,
         "pads": [0, 0, 0, 0],
-        "target_face_side": target_face_side,
-        "face_selection": "two-highest-confidence-horizontal-v1",
+        "face_selection": FACE_SELECTION_VERSION,
+        "keyframe_interval": FACE_KEYFRAME_INTERVAL,
         "source_offset_frames": int(source_offset_frames),
         "nosmooth": True,
     })
