@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import argparse
@@ -12,6 +13,12 @@ from typing import Any
 import cv2
 import numpy as np
 
+from universal_detection import UniversalFaceDetector
+from speaker_face_detection import (
+    detect_speaker_boxes,
+    ALGORITHM_VERSION,
+)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMP = ROOT / "temp"
@@ -24,10 +31,9 @@ WIDTH = 1280
 HEIGHT = 720
 FPS = 25
 
-# Preserve the confirmed face-box padding.
 PADS = (0, 0, 0, 0)
 
-FACE_CACHE_VERSION = 4
+FACE_CACHE_VERSION = 5
 FACE_CROP_SIZE = 96
 
 _HASH_CACHE: dict[str, str] = {}
@@ -175,6 +181,56 @@ def load_inference(checkpoint: Path):
 
     import inference
 
+    # Wav2Lip normally expects a valid face coordinate for every frame.
+    # When tracking has no valid face, our face detector returns None.
+    # In that case preserve the original frame instead of crashing.
+    source = inference_file.read_text(encoding="utf-8")
+
+    old_loop = """    for p, f, c in zip(pred, frames, coords):
+        y1, y2, x1, x2 = c
+        p = cv2.resize(p.astype(np.uint8), (x2 - x1, y2 - y1))
+        f[y1:y2, x1:x2] = p
+        out.write(f)
+"""
+
+    new_loop = """    for p, f, c in zip(pred, frames, coords):
+        if c is None:
+            out.write(f)
+            continue
+
+        y1, y2, x1, x2 = c
+        p = cv2.resize(p.astype(np.uint8), (x2 - x1, y2 - y1))
+        f[y1:y2, x1:x2] = p
+        out.write(f)
+"""
+
+    if new_loop not in source:
+        if old_loop not in source:
+            raise RuntimeError(
+                "Could not safely patch Wav2Lip inference output loop. "
+                "The upstream inference.py code has changed. "
+                "No unsafe automatic replacement was attempted."
+            )
+
+        source = source.replace(
+            old_loop,
+            new_loop,
+            1,
+        )
+
+        inference_file.write_text(
+            source,
+            encoding="utf-8",
+        )
+
+        log(
+            "[Wav2Lip] Missing-face passthrough patch installed."
+        )
+    else:
+        log(
+            "[Wav2Lip] Missing-face passthrough patch already present."
+        )
+
     return inference
 
 
@@ -211,7 +267,8 @@ def _face_cache_identity(
             f"v={FACE_CACHE_VERSION}|video={video_hash}|"
             f"detector={detector_hash}|size={WIDTH}x{HEIGHT}|"
             f"fps={FPS}|pads={PADS}|"
-            "selection=two-highest-confidence-horizontal-v1"
+            f"algorithm={ALGORITHM_VERSION}|"
+            "keyframe_interval=10"
         ).encode("utf-8")
     ).hexdigest()
 
@@ -243,7 +300,7 @@ def _valid_box(
 def _read_face_cache(
     cache_path: Path,
     identity: str,
-) -> list[tuple[int, int, int, int]] | None:
+) -> list[tuple[int, int, int, int] | None] | None:
 
     if not cache_path.is_file():
         return None
@@ -270,6 +327,10 @@ def _read_face_cache(
         boxes = []
 
         for box in raw_boxes:
+            if box is None:
+                boxes.append(None)
+                continue
+
             if not _valid_box(box, width, height):
                 return None
 
@@ -296,13 +357,15 @@ def _detect_source_boxes(
     detector,
     video_path: Path,
     speaker: str,
-) -> list[tuple[int, int, int, int]]:
+) -> list[tuple[int, int, int, int] | None]:
     """
-    Detect all faces in every frame and select the correct speaker.
+    Detect speaker face coordinates using:
+      1. SFD on every tenth frame.
+      2. Universal detector only if SFD returns fewer than two faces.
+      3. KLT optical-flow tracking between keyframes.
+      4. Temporal lower-face motion for active-speaker selection.
 
-    Fixed layout:
-        Tarun = left face.
-        Rohan = right face.
+    No fixed left/right speaker assumption is used.
     """
 
     if speaker not in ("rohan", "tarun"):
@@ -310,256 +373,27 @@ def _detect_source_boxes(
             f"Unsupported speaker for face selection: {speaker}"
         )
 
-    target_side = (
-        "right"
-        if speaker == "rohan"
-        else "left"
+    def create_universal_detector():
+        log(
+            "[face-detection] Initializing Universal detector "
+            "because SFD did not find enough faces."
+        )
+
+        return UniversalFaceDetector(
+            device=str(detector.device)
+        )
+
+    boxes = detect_speaker_boxes(
+        video_path=video_path,
+        sfd_detector=detector,
+        universal_detector_factory=create_universal_detector,
+        pads=PADS,
     )
 
-    capture = cv2.VideoCapture(str(video_path))
-
-    if not capture.isOpened():
-        raise RuntimeError(
-            f"Could not open normalized source: {video_path}"
-        )
-
-    pady1, pady2, padx1, padx2 = PADS
-
-    boxes: list[tuple[int, int, int, int]] = []
-    batch: list[np.ndarray] = []
-
-    batch_size = 16
-
-    def detect_batch() -> None:
-        nonlocal batch_size
-
-        if not batch:
-            return
-
-        offset = 0
-        current_size = min(
-            batch_size,
-            len(batch),
-        )
-
-        while offset < len(batch):
-            size = min(
-                current_size,
-                len(batch) - offset,
-            )
-
-            frames = np.asarray(
-                batch[offset:offset + size]
-            )
-
-            rgb_frames = frames[..., ::-1].copy()
-
-            try:
-                predictions = (
-                    detector.face_detector.detect_from_batch(
-                        rgb_frames
-                    )
-                )
-
-            except RuntimeError:
-                if size <= 1:
-                    raise
-
-                current_size = max(
-                    1,
-                    size // 2,
-                )
-
-                batch_size = min(
-                    batch_size,
-                    current_size,
-                )
-
-                log(
-                    "[face-cache] SFD batch reduced "
-                    f"to {current_size} after memory pressure"
-                )
-
-                continue
-
-            if len(predictions) != size:
-                raise RuntimeError(
-                    f"SFD returned {len(predictions)} "
-                    f"frame results for {size} frames."
-                )
-
-            batch_start_frame = len(boxes)
-
-            for frame_index, (detections, frame) in enumerate(
-                zip(predictions, frames)
-            ):
-                frame_number = (
-                    batch_start_frame + frame_index + 1
-                )
-
-                if detections is None or len(detections) < 2:
-                    raise ValueError(
-                        f"Expected two visible faces in "
-                        f"{speaker} source frame {frame_number}, "
-                        f"but detected "
-                        f"{0 if detections is None else len(detections)}. "
-                        "Refusing to apply lipsync to an "
-                        "unverified face."
-                    )
-
-                valid_detections = []
-
-                for detection in detections:
-                    if len(detection) < 5:
-                        continue
-
-                    try:
-                        x1, y1, x2, y2 = (
-                            float(value)
-                            for value in detection[:4]
-                        )
-
-                        confidence = float(detection[4])
-
-                    except (
-                        TypeError,
-                        ValueError,
-                    ):
-                        continue
-
-                    x1 = max(
-                        0,
-                        min(frame.shape[1], int(round(x1))),
-                    )
-
-                    y1 = max(
-                        0,
-                        min(frame.shape[0], int(round(y1))),
-                    )
-
-                    x2 = max(
-                        0,
-                        min(frame.shape[1], int(round(x2))),
-                    )
-
-                    y2 = max(
-                        0,
-                        min(frame.shape[0], int(round(y2))),
-                    )
-
-                    if (
-                        x2 <= x1
-                        or y2 <= y1
-                        or confidence <= 0.5
-                    ):
-                        continue
-
-                    valid_detections.append({
-                        "x1": x1,
-                        "y1": y1,
-                        "x2": x2,
-                        "y2": y2,
-                        "confidence": confidence,
-                        "center_x": (x1 + x2) / 2.0,
-                    })
-
-                if len(valid_detections) < 2:
-                    raise ValueError(
-                        f"Only {len(valid_detections)} valid faces "
-                        f"found in {speaker} frame {frame_number}. "
-                        "Refusing to select an unverified face."
-                    )
-
-                strongest_faces = sorted(
-                    valid_detections,
-                    key=lambda item: item["confidence"],
-                    reverse=True,
-                )[:2]
-
-                strongest_faces.sort(
-                    key=lambda item: item["center_x"]
-                )
-
-                selected = (
-                    strongest_faces[1]
-                    if target_side == "right"
-                    else strongest_faces[0]
-                )
-
-                x1 = max(
-                    0,
-                    selected["x1"] - padx1,
-                )
-
-                x2 = min(
-                    frame.shape[1],
-                    selected["x2"] + padx2,
-                )
-
-                y1 = max(
-                    0,
-                    selected["y1"] - pady1,
-                )
-
-                y2 = min(
-                    frame.shape[0],
-                    selected["y2"] + pady2,
-                )
-
-                box = (
-                    y1,
-                    y2,
-                    x1,
-                    x2,
-                )
-
-                if not _valid_box(
-                    box,
-                    frame.shape[1],
-                    frame.shape[0],
-                ):
-                    raise ValueError(
-                        f"Invalid selected {target_side} face "
-                        f"for {speaker}, frame {frame_number}: "
-                        f"{box}"
-                    )
-
-                boxes.append(box)
-
-            offset += size
-
-        batch.clear()
-
-    frame_count = 0
-
-    try:
-        while True:
-            ok, frame = capture.read()
-
-            if not ok:
-                break
-
-            frame_count += 1
-            batch.append(frame)
-
-            if len(batch) >= batch_size:
-                detect_batch()
-
-        detect_batch()
-
-    finally:
-        capture.release()
-
-    if frame_count == 0 or len(boxes) != frame_count:
-        raise RuntimeError(
-            f"Face detection count mismatch for {speaker}: "
-            f"{len(boxes)} selected boxes / "
-            f"{frame_count} source frames"
-        )
-
     log(
-        f"[face-cache] Selected {target_side} face "
-        f"for {speaker}: {len(boxes)} frames"
+        f"[face-cache] Speaker={speaker}; "
+        f"{len(boxes)} frame-aligned coordinates generated; "
+        f"missing={sum(box is None for box in boxes)}"
     )
 
     return boxes
@@ -568,7 +402,7 @@ def _detect_source_boxes(
 def load_face_coordinate_cache(
     inference,
     normalized_sources: dict[str, Path],
-) -> dict[str, list[tuple[int, int, int, int]]]:
+) -> dict[str, list[tuple[int, int, int, int] | None]]:
 
     FACE_CACHE_DIR.mkdir(
         parents=True,
@@ -613,7 +447,7 @@ def load_face_coordinate_cache(
             log(
                 f"[face-cache] HIT speaker={speaker}; "
                 f"{len(boxes)} frame coordinates reused; "
-                "SFD not loaded"
+                "SFD and Universal detection skipped"
             )
 
         else:
@@ -657,7 +491,7 @@ def load_face_coordinate_cache(
 
         log(
             f"[face-cache] MISS speaker={speaker}; "
-            "running one source-level face scan"
+            "running keyframe detection and tracking"
         )
 
         boxes = _detect_source_boxes(
@@ -671,14 +505,16 @@ def load_face_coordinate_cache(
             "identity": identity,
             "video_sha256": video_hash,
             "detector_sha256": detector_hash,
+            "algorithm": ALGORITHM_VERSION,
             "speaker": speaker,
             "width": WIDTH,
             "height": HEIGHT,
             "fps": FPS,
             "pads": list(PADS),
+            "keyframe_interval": 10,
             "frame_count": len(boxes),
             "boxes": [
-                list(box)
+                list(box) if box is not None else None
                 for box in boxes
             ],
         }
@@ -701,7 +537,8 @@ def load_face_coordinate_cache(
 
         log(
             f"[face-cache] SAVED speaker={speaker}; "
-            f"{len(boxes)} source frames detected exactly once"
+            f"{len(boxes)} frame-aligned entries; "
+            f"missing={sum(box is None for box in boxes)}"
         )
 
     return boxes_by_speaker
@@ -752,7 +589,25 @@ def install_cached_face_detect(
                 offset + frame_index
             ) % len(boxes)
 
-            y1, y2, x1, x2 = boxes[source_frame_index]
+            box = boxes[source_frame_index]
+
+            if box is None:
+                # Dummy crop keeps Wav2Lip's batch tensor dimensions
+                # consistent. The output loop writes the original frame.
+                results.append([
+                    np.zeros(
+                        (
+                            FACE_CROP_SIZE,
+                            FACE_CROP_SIZE,
+                            3,
+                        ),
+                        dtype=np.uint8,
+                    ),
+                    None,
+                ])
+                continue
+
+            y1, y2, x1, x2 = box
 
             face = crops.get(source_frame_index)
 
@@ -1107,7 +962,7 @@ def main() -> None:
         f"[Wav2Lip] Persistent batch started: "
         f"{len(tasks)} tasks; "
         f"{len(normalized_sources)} normalized speaker clips; "
-        "source-frame face coordinates and "
+        "keyframe face coordinates and "
         "96x96 crops cached."
     )
 
