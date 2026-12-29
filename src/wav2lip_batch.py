@@ -1,9 +1,9 @@
-
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +11,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMP = ROOT / "temp"
@@ -23,13 +24,10 @@ WIDTH = 1280
 HEIGHT = 720
 FPS = 25
 
-# Do not extend the detected face box below the chin.
-# Extra bottom padding can shift the generated mouth placement downward.
+# Preserve the confirmed face-box padding.
 PADS = (0, 0, 0, 0)
 
-# Version 4 invalidates previous single-face coordinate caches.
 FACE_CACHE_VERSION = 4
-
 FACE_CROP_SIZE = 96
 
 _HASH_CACHE: dict[str, str] = {}
@@ -46,7 +44,10 @@ def sha256_file(path: Path) -> str:
         digest = hashlib.sha256()
 
         with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            for chunk in iter(
+                lambda: handle.read(1024 * 1024),
+                b"",
+            ):
                 digest.update(chunk)
 
         _HASH_CACHE[key] = digest.hexdigest()
@@ -302,10 +303,6 @@ def _detect_source_boxes(
     Fixed layout:
         Tarun = left face.
         Rohan = right face.
-
-    The SFD detector returns all face detections. This function
-    selects the two highest-confidence faces and then chooses
-    the correct face by horizontal position.
     """
 
     if speaker not in ("rohan", "tarun"):
@@ -346,7 +343,6 @@ def _detect_source_boxes(
         )
 
         while offset < len(batch):
-
             size = min(
                 current_size,
                 len(batch) - offset,
@@ -356,8 +352,6 @@ def _detect_source_boxes(
                 batch[offset:offset + size]
             )
 
-            # FaceAlignment normally converts BGR to RGB
-            # before invoking its SFD detector.
             rgb_frames = frames[..., ::-1].copy()
 
             try:
@@ -368,7 +362,6 @@ def _detect_source_boxes(
                 )
 
             except RuntimeError:
-
                 if size <= 1:
                     raise
 
@@ -398,12 +391,8 @@ def _detect_source_boxes(
             batch_start_frame = len(boxes)
 
             for frame_index, (detections, frame) in enumerate(
-                zip(
-                    predictions,
-                    frames,
-                )
+                zip(predictions, frames)
             ):
-
                 frame_number = (
                     batch_start_frame + frame_index + 1
                 )
@@ -421,7 +410,6 @@ def _detect_source_boxes(
                 valid_detections = []
 
                 for detection in detections:
-
                     if len(detection) < 5:
                         continue
 
@@ -482,14 +470,12 @@ def _detect_source_boxes(
                         "Refusing to select an unverified face."
                     )
 
-                # Ignore weaker extra detections.
                 strongest_faces = sorted(
                     valid_detections,
                     key=lambda item: item["confidence"],
                     reverse=True,
                 )[:2]
 
-                # The confirmed fixed layout determines identity.
                 strongest_faces.sort(
                     key=lambda item: item["center_x"]
                 )
@@ -548,7 +534,6 @@ def _detect_source_boxes(
 
     try:
         while True:
-
             ok, frame = capture.read()
 
             if not ok:
@@ -602,11 +587,9 @@ def load_face_coordinate_cache(
         raise FileNotFoundError(detector_path)
 
     boxes_by_speaker = {}
-
     pending = []
 
     for speaker, video_path in normalized_sources.items():
-
         identity, video_hash, detector_hash = (
             _face_cache_identity(
                 video_path,
@@ -625,7 +608,6 @@ def load_face_coordinate_cache(
         )
 
         if boxes is not None:
-
             boxes_by_speaker[speaker] = boxes
 
             log(
@@ -635,7 +617,6 @@ def load_face_coordinate_cache(
             )
 
         else:
-
             pending.append(
                 (
                     speaker,
@@ -647,11 +628,9 @@ def load_face_coordinate_cache(
                 )
             )
 
-    # Load SFD only if at least one speaker cache is missing.
     detector = None
 
     if pending:
-
         log(
             "[face-cache] Loading SFD once "
             "for source-cache misses..."
@@ -667,7 +646,6 @@ def load_face_coordinate_cache(
 
         inference._podcast_face_detector = detector
 
-    # Reuse one detector instance for all missing speaker caches.
     for (
         speaker,
         video_path,
@@ -733,10 +711,11 @@ def install_cached_face_detect(
     inference,
     boxes_by_speaker,
 ) -> None:
-    """Serve cached coordinates and 96x96 face crops."""
+    """Reuse source face coordinates with per-task frame offsets."""
 
     current_speaker = {
         "value": None,
+        "offset_frame": 0,
     }
 
     crop_cache: dict[str, dict[int, np.ndarray]] = {
@@ -745,7 +724,6 @@ def install_cached_face_detect(
     }
 
     def cached_face_detect(images):
-
         speaker = current_speaker["value"]
 
         if speaker not in boxes_by_speaker:
@@ -757,32 +735,34 @@ def install_cached_face_detect(
         boxes = boxes_by_speaker[speaker]
         crops = crop_cache[speaker]
 
-        # Wav2Lip may truncate source frames to audio length.
-        if len(images) > len(boxes):
+        if not boxes:
             raise RuntimeError(
-                f"Frame/face-cache mismatch for {speaker}: "
-                f"{len(images)} inference frames vs "
-                f"{len(boxes)} cached boxes. "
-                "The normalized source changed after "
-                "face-cache creation."
+                f"Empty face-coordinate cache for {speaker}"
             )
+
+        offset = (
+            int(current_speaker["offset_frame"])
+            % len(boxes)
+        )
 
         results = []
 
         for frame_index, frame in enumerate(images):
+            source_frame_index = (
+                offset + frame_index
+            ) % len(boxes)
 
-            y1, y2, x1, x2 = boxes[frame_index]
+            y1, y2, x1, x2 = boxes[source_frame_index]
 
-            face = crops.get(frame_index)
+            face = crops.get(source_frame_index)
 
             if face is None:
-
                 face = frame[y1:y2, x1:x2]
 
                 if face.size == 0:
                     raise RuntimeError(
                         f"Empty face crop for {speaker}, "
-                        f"frame {frame_index}"
+                        f"source frame {source_frame_index}"
                     )
 
                 face = cv2.resize(
@@ -791,31 +771,135 @@ def install_cached_face_detect(
                     interpolation=cv2.INTER_LINEAR,
                 )
 
-                crops[frame_index] = face
+                crops[source_frame_index] = face
 
-            results.append(
-                [
-                    face,
-                    (
-                        int(y1),
-                        int(y2),
-                        int(x1),
-                        int(x2),
-                    ),
-                ]
-            )
+            results.append([
+                face,
+                (
+                    int(y1),
+                    int(y2),
+                    int(x1),
+                    int(x2),
+                ),
+            ])
 
         return results
 
     inference.face_detect = cached_face_detect
 
-    inference._podcast_current_speaker = (
-        current_speaker
+    inference._podcast_current_speaker = current_speaker
+    inference._podcast_face_crop_cache = crop_cache
+
+
+def prepare_offset_source(
+    normalized_video: Path,
+    output: Path,
+    offset_frames: int,
+    expected_duration: float,
+    speaker: str,
+) -> None:
+    """
+    Rotate the normalized source so frame zero is the requested
+    offset, then loop it to the current dialogue duration.
+    """
+
+    capture = cv2.VideoCapture(str(normalized_video))
+
+    if not capture.isOpened():
+        raise RuntimeError(
+            f"Cannot open normalized source: {normalized_video}"
+        )
+
+    frame_count = int(
+        capture.get(cv2.CAP_PROP_FRAME_COUNT)
     )
 
-    inference._podcast_face_crop_cache = (
-        crop_cache
+    capture.release()
+
+    if frame_count <= 0:
+        raise RuntimeError(
+            f"Invalid source frame count for {speaker}"
+        )
+
+    offset_frames %= frame_count
+
+    output.parent.mkdir(
+        parents=True,
+        exist_ok=True,
     )
+
+    rotated = output.with_name(
+        output.stem + "_rotated.mp4"
+    )
+
+    rotated.unlink(missing_ok=True)
+    output.unlink(missing_ok=True)
+
+    if offset_frames == 0:
+        shutil.copy2(
+            normalized_video,
+            rotated,
+        )
+
+    else:
+        filter_graph = (
+            "[0:v]split=2[tail_input][head_input];"
+            f"[tail_input]trim=start_frame={offset_frames},"
+            "setpts=PTS-STARTPTS[tail];"
+            f"[head_input]trim=end_frame={offset_frames},"
+            "setpts=PTS-STARTPTS[head];"
+            "[tail][head]concat=n=2:v=1:a=0[out]"
+        )
+
+        run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", str(normalized_video),
+                "-filter_complex", filter_graph,
+                "-map", "[out]",
+                "-an",
+                "-r", str(FPS),
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "18",
+                "-pix_fmt", "yuv420p",
+                str(rotated),
+            ],
+            f"Rotate {speaker} source clip",
+        )
+
+    try:
+        run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-stream_loop", "-1",
+                "-i", str(rotated),
+                "-t", f"{expected_duration:.4f}",
+                "-an",
+                "-vf", f"fps={FPS},setsar=1",
+                "-r", str(FPS),
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "18",
+                "-pix_fmt", "yuv420p",
+                str(output),
+            ],
+            f"Loop offset source for {speaker}",
+        )
+
+    finally:
+        rotated.unlink(missing_ok=True)
+
+    if not output.is_file() or output.stat().st_size == 0:
+        raise RuntimeError(
+            f"Offset source preparation failed for {speaker}"
+        )
 
 
 def process_task(
@@ -830,40 +914,28 @@ def process_task(
     speaker = str(task["speaker"])
     audio_path = Path(task["audio"])
     output = Path(task["building_output"])
+    looped = Path(task["looped"])
+
+    expected_duration = float(
+        task["expected_duration"]
+    )
+
+    offset_frames = int(
+        task.get("source_offset_frames", 0)
+    )
 
     if not audio_path.is_file():
         raise FileNotFoundError(audio_path)
 
     log(
-        f"\n[LIP-SYNC {index}/{total}] {speaker}"
+        f"\n[LIP-SYNC {index}/{total}] {speaker} "
+        f"source-offset={offset_frames / FPS:.2f}s"
     )
-
-    inference._podcast_current_speaker["value"] = speaker
-
-    inference.args = inference.parser.parse_args(
-        [
-            "--checkpoint_path",
-            str(checkpoint),
-            "--face",
-            str(normalized_video),
-            "--audio",
-            str(audio_path),
-            "--outfile",
-            str(output),
-            "--pads",
-            "0",
-            "0",
-            "0",
-            "0",
-            "--nosmooth",
-        ]
-    )
-
-    inference.args.img_size = FACE_CROP_SIZE
 
     result_video = TEMP / "result.avi"
     result_video.unlink(missing_ok=True)
     output.unlink(missing_ok=True)
+    looped.unlink(missing_ok=True)
 
     output.parent.mkdir(
         parents=True,
@@ -871,6 +943,57 @@ def process_task(
     )
 
     try:
+        prepare_offset_source(
+            normalized_video,
+            looped,
+            offset_frames,
+            expected_duration,
+            speaker,
+        )
+
+        capture = cv2.VideoCapture(str(normalized_video))
+
+        if not capture.isOpened():
+            raise RuntimeError(
+                f"Cannot inspect source frame count: {normalized_video}"
+            )
+
+        source_frame_count = int(
+            capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        )
+
+        capture.release()
+
+        if source_frame_count <= 0:
+            raise RuntimeError(
+                f"Invalid source frame count for {speaker}"
+            )
+
+        inference._podcast_current_speaker["value"] = speaker
+        inference._podcast_current_speaker["offset_frame"] = (
+            offset_frames % source_frame_count
+        )
+
+        inference.args = inference.parser.parse_args(
+            [
+                "--checkpoint_path",
+                str(checkpoint),
+                "--face",
+                str(looped),
+                "--audio",
+                str(audio_path),
+                "--outfile",
+                str(output),
+                "--pads",
+                "0",
+                "0",
+                "0",
+                "0",
+                "--nosmooth",
+            ]
+        )
+
+        inference.args.img_size = FACE_CROP_SIZE
 
         inference.main()
 
@@ -888,10 +1011,10 @@ def process_task(
 
     finally:
         result_video.unlink(missing_ok=True)
+        looped.unlink(missing_ok=True)
 
 
 def main() -> None:
-
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
@@ -937,12 +1060,15 @@ def main() -> None:
 
     # Normalize every unique speaker source only once.
     for task in tasks:
-
         speaker = str(task["speaker"])
         source = Path(task["source_video"])
 
-        if speaker in original_sources:
+        if speaker not in ("rohan", "tarun"):
+            raise ValueError(
+                f"Unsupported speaker in manifest: {speaker}"
+            )
 
+        if speaker in original_sources:
             if (
                 original_sources[speaker].resolve()
                 != source.resolve()
@@ -990,7 +1116,6 @@ def main() -> None:
         tasks,
         start=1,
     ):
-
         speaker = str(task["speaker"])
 
         process_task(
