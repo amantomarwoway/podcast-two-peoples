@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Two-speaker podcast renderer with phased TTS, lip-sync, zoom and visual effects."""
+"""Two-speaker podcast renderer with phased TTS, lip-sync and visual effects."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import shutil
 import subprocess
@@ -27,12 +26,9 @@ AUDIO_CACHE = CACHE / "audio"
 LIPSYNC_CACHE = CACHE / "lipsync"
 
 SEGMENTS = TEMP / "segments"
-ZOOM_SEGMENTS = TEMP / "zoom_segments"
 
 OUTPUT = ROOT / "output"
 FINAL = OUTPUT / "final_podcast.mp4"
-BASE_VIDEO = TEMP / "podcast_before_zoom.mp4"
-CONCAT_LIST = TEMP / "zoom_concat.txt"
 
 ROHAN_VIDEO = INPUT / "rohan_clip.mp4"
 TARUN_VIDEO = INPUT / "tarun_clip.mp4"
@@ -52,9 +48,6 @@ HEIGHT = 720
 SAMPLE_RATE = 24000
 
 TRANSITION = 0.35
-ZOOM_INTERVAL = 60.0
-ZOOM_AMOUNT = 1.08
-ZOOM_SPEED = 0.00002
 
 # Bump version so previous start-from-zero lip-sync cache is not reused.
 CACHE_VERSION = "podcast-phased-cache-v5-offset-effects"
@@ -495,7 +488,7 @@ def generate_all_audio(
 ) -> list[Path]:
     log("")
     log("=" * 60)
-    log("PHASE 1/4: GENERATING ALL DIALOGUE AUDIO")
+    log("PHASE 1/3: GENERATING ALL DIALOGUE AUDIO")
     log("=" * 60)
 
     audio_files: list[Path] = []
@@ -688,7 +681,7 @@ def generate_all_lipsync(
 ) -> list[Path]:
     log("")
     log("=" * 60)
-    log("PHASE 2/4: GENERATING ALL LIP-SYNC VIDEOS")
+    log("PHASE 2/3: GENERATING ALL LIP-SYNC VIDEOS")
     log("ONE MODEL LOAD; INDEPENDENT SPEAKER SOURCE OFFSETS")
     log("=" * 60)
 
@@ -916,23 +909,8 @@ def generate_all_lipsync(
 
 
 # ============================================================
-# ASSEMBLE ALL DIALOGUE BEFORE ZOOM
+# ASSEMBLE ALL DIALOGUE
 # ============================================================
-
-def calculate_transition_duration(clips: list[Path]) -> float:
-    if len(clips) < 2:
-        return 0.0
-
-    lengths = [
-        duration(path)
-        for path in clips
-    ]
-
-    return min(
-        TRANSITION,
-        min(lengths) / 3.0,
-    )
-
 
 def assemble_video(clips: list[Path]) -> None:
     if not clips:
@@ -941,7 +919,7 @@ def assemble_video(clips: list[Path]) -> None:
         )
 
     if len(clips) == 1:
-        shutil.copy2(clips[0], BASE_VIDEO)
+        shutil.copy2(clips[0], FINAL)
         return
 
     lengths = [
@@ -1010,7 +988,7 @@ def assemble_video(clips: list[Path]) -> None:
 
         elapsed += lengths[index] - transition
 
-    BASE_VIDEO.unlink(missing_ok=True)
+    FINAL.unlink(missing_ok=True)
 
     run(
         [
@@ -1032,222 +1010,19 @@ def assemble_video(clips: list[Path]) -> None:
             "-ar", "44100",
             "-ac", "2",
             "-movflags", "+faststart",
-            str(BASE_VIDEO),
-        ],
-        "Assemble complete dialogue video",
-    )
-
-    if not valid_media(
-        BASE_VIDEO,
-        require_video=True,
-        require_audio=True,
-    ):
-        raise RuntimeError(
-            "Pre-zoom assembled video is invalid."
-        )
-
-
-# ============================================================
-# PHASE 3: APPLY ZOOM ONCE PER 60-SECOND SEGMENT
-# ============================================================
-
-def add_zoom_effect(
-    source: Path,
-    target: Path,
-    index: int,
-    start: float,
-    length: float,
-) -> None:
-    if index % 2 == 0:
-        zoom = (
-            f"zoompan=z='min(zoom+{ZOOM_SPEED},{ZOOM_AMOUNT})':"
-            "d=1:"
-            "x='iw/2-(iw/zoom/2)':"
-            "y='ih/2-(ih/zoom/2)':"
-            f"s={WIDTH}x{HEIGHT}:fps={FPS}"
-        )
-    else:
-        zoom = (
-            f"zoompan=z='if(eq(on,1),{ZOOM_AMOUNT},"
-            f"max(zoom-{ZOOM_SPEED},1.0))':"
-            "d=1:"
-            "x='iw/2-(iw/zoom/2)':"
-            "y='ih/2-(ih/zoom/2)':"
-            f"s={WIDTH}x{HEIGHT}:fps={FPS}"
-        )
-
-    target.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    run(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-i", str(source),
-            "-ss", f"{start:.4f}",
-            "-t", f"{length:.4f}",
-            "-vf", zoom,
-            "-af", "aresample=44100",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "19",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "44100",
-            "-ac", "2",
-            "-movflags", "+faststart",
-            str(target),
-        ],
-        f"Zoom segment {index + 1}",
-    )
-
-    if not valid_media(
-        target,
-        require_video=True,
-        require_audio=True,
-    ):
-        raise RuntimeError(
-            f"Zoom segment failed validation: {target}"
-        )
-
-
-def concat_zoom_segments(
-    segments: list[Path],
-) -> None:
-    if not segments:
-        raise RuntimeError(
-            "No zoom segments were generated."
-        )
-
-    def escape_concat_path(path: Path) -> str:
-        return str(path.resolve()).replace(
-            "'",
-            "'\\''",
-        )
-
-    CONCAT_LIST.write_text(
-        "".join(
-            f"file '{escape_concat_path(path)}'\n"
-            for path in segments
-        ),
-        encoding="utf-8",
-    )
-
-    FINAL.unlink(missing_ok=True)
-
-    run(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(CONCAT_LIST),
-            "-c", "copy",
-            "-movflags", "+faststart",
             str(FINAL),
         ],
-        "Join all 60-second zoom segments",
-    )
-
-
-def apply_zoom_every_minute() -> None:
-    log("")
-    log("=" * 60)
-    log("PHASE 3/4: APPLYING ZOOM EVERY 60 SECONDS")
-    log("=" * 60)
-
-    if not valid_media(
-        BASE_VIDEO,
-        require_video=True,
-        require_audio=True,
-    ):
-        raise RuntimeError(
-            "Cannot apply zoom: assembled base video is invalid."
-        )
-
-    total_duration = duration(BASE_VIDEO)
-
-    total_segments = math.ceil(
-        total_duration / ZOOM_INTERVAL
-    )
-
-    log(
-        f"[zoom] Total video duration: "
-        f"{total_duration:.2f} seconds"
-    )
-
-    log(
-        f"[zoom] Creating {total_segments} "
-        f"segments of up to {ZOOM_INTERVAL:.0f} seconds."
-    )
-
-    if ZOOM_SEGMENTS.exists():
-        shutil.rmtree(ZOOM_SEGMENTS)
-
-    ZOOM_SEGMENTS.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    rendered_segments: list[Path] = []
-
-    for index in range(total_segments):
-        start = index * ZOOM_INTERVAL
-
-        segment_length = min(
-            ZOOM_INTERVAL,
-            total_duration - start,
-        )
-
-        if segment_length <= 0:
-            continue
-
-        target = (
-            ZOOM_SEGMENTS
-            / f"zoom_{index:04d}.mp4"
-        )
-
-        log(
-            f"[zoom {index + 1}/{total_segments}] "
-            f"{start:.1f}s - "
-            f"{start + segment_length:.1f}s"
-        )
-
-        add_zoom_effect(
-            BASE_VIDEO,
-            target,
-            index,
-            start,
-            segment_length,
-        )
-
-        rendered_segments.append(target)
-
-    concat_zoom_segments(
-        rendered_segments
+        "Assemble complete dialogue video",
     )
 
     if not valid_media(
         FINAL,
         require_video=True,
         require_audio=True,
-        expected_duration=total_duration,
     ):
         raise RuntimeError(
-            "Final zoomed video failed validation."
+            "Assembled podcast video is invalid."
         )
-
-    log(
-        "[PHASE 3 COMPLETE] "
-        "60-second zoom segments assembled."
-    )
 
 
 # ============================================================
@@ -1305,20 +1080,13 @@ def main() -> None:
     )
 
     # Clear temporary render products, not reusable caches.
-    for folder in (
-        SEGMENTS,
-        ZOOM_SEGMENTS,
-    ):
-        if folder.exists():
-            shutil.rmtree(folder)
+    if SEGMENTS.exists():
+        shutil.rmtree(SEGMENTS)
 
-        folder.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-    BASE_VIDEO.unlink(missing_ok=True)
-    CONCAT_LIST.unlink(missing_ok=True)
+    SEGMENTS.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     # PHASE 1: All TTS first.
     audio_files = generate_all_audio(turns)
@@ -1335,26 +1103,15 @@ def main() -> None:
 
     assemble_video(lipsync_files)
 
-    # PHASE 3: Zoom only after complete video assembly.
-    apply_zoom_every_minute()
-
-    # PHASE 4: Apply the visual package to the completed video.
+    # PHASE 3: Apply the retained billboard and cinematic effects.
     from visual_effects import render_visual_effects
 
-    transition_duration = calculate_transition_duration(
-        lipsync_files
-    )
-
     log("")
-    log("[visual-effects] Applying cinematic grade, billboards and stickers.")
+    log("[visual-effects] Applying billboard effects and cinematic grade.")
 
     render_visual_effects(
         video_path=FINAL,
         output_path=FINAL,
-        turns=turns,
-        audio_files=audio_files,
-        audio_duration=duration,
-        transition_duration=transition_duration,
     )
 
     validate_output()
