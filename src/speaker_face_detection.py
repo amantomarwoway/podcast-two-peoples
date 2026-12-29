@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -9,17 +10,41 @@ import numpy as np
 
 KEYFRAME_INTERVAL = 10
 MIN_CONFIDENCE = 0.50
-MAX_TRACKS = 4
-TRACK_POINTS = 30
+MAX_TRACKS = 1
+TRACK_POINTS = 100
 
-ALGORITHM_VERSION = "sfd-universal-klt-mouth-motion-v2"
+ALGORITHM_VERSION = "sfd-universal-template-klt-speaker-roi-v3"
+
+# Normalized 1280x720 coordinates: (y1, y2, x1, x2)
+# Rohan = right/yellow character
+# Tarun = left/blue character
+SPEAKER_FACE_SEEDS = {
+    "rohan": (90, 490, 650, 1010),
+    "tarun": (60, 470, 80, 600),
+}
+
+SPEAKER_SEARCH_X = {
+    "rohan": (500, 1280),
+    "tarun": (0, 700),
+}
+
+TEMPLATE_SCALES = (
+    0.70, 0.80, 0.90, 1.00, 1.10,
+    1.20, 1.30, 1.40, 1.50,
+)
+
+TEMPLATE_MATCH_MIN = 0.48
+TEMPLATE_UPDATE_MIN = 0.68
 
 
-def _valid_box(box, width, height) -> bool:
+def _valid_box(box: Any, width: int, height: int) -> bool:
     if not isinstance(box, (tuple, list)) or len(box) != 4:
         return False
 
-    y1, y2, x1, x2 = [int(v) for v in box]
+    try:
+        y1, y2, x1, x2 = (int(v) for v in box)
+    except (TypeError, ValueError):
+        return False
 
     return (
         0 <= y1 < y2 <= height
@@ -41,7 +66,7 @@ def _iou(a, b) -> float:
     area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
     area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
 
-    union = area_a + area_b - intersection
+    union = area_a + area_b
 
     return intersection / union if union else 0.0
 
@@ -89,25 +114,20 @@ def _sfd_detect(detector, frame):
         np.expand_dims(rgb, axis=0)
     )
 
-    if not predictions:
-        return []
-
-    raw = predictions[0]
-
-    if raw is None:
+    if not predictions or predictions[0] is None:
         return []
 
     height, width = frame.shape[:2]
     detections = []
 
-    for item in raw:
+    for item in predictions[0]:
         if len(item) < 5:
             continue
 
         try:
-            x1, y1, x2, y2 = [
+            x1, y1, x2, y2 = (
                 float(v) for v in item[:4]
-            ]
+            )
             confidence = float(item[4])
         except (TypeError, ValueError):
             continue
@@ -156,11 +176,11 @@ def _points_for_box(gray, box):
         roi,
         maxCorners=TRACK_POINTS,
         qualityLevel=0.01,
-        minDistance=5,
+        minDistance=4,
         blockSize=5,
     )
 
-    if points is None:
+    if points is None or len(points) < 6:
         return None
 
     points[:, 0, 0] += x1
@@ -170,8 +190,8 @@ def _points_for_box(gray, box):
 
 
 def _track_box(previous_gray, current_gray, box, points):
-    if points is None or len(points) < 4:
-        return None, None
+    if points is None or len(points) < 6:
+        return box, None
 
     next_points, status, _ = cv2.calcOpticalFlowPyrLK(
         previous_gray,
@@ -183,42 +203,99 @@ def _track_box(previous_gray, current_gray, box, points):
         criteria=(
             cv2.TERM_CRITERIA_EPS
             | cv2.TERM_CRITERIA_COUNT,
-            30,
+            25,
             0.01,
         ),
     )
 
     if next_points is None or status is None:
-        return None, None
+        return box, None
 
-    good_old = points[status.reshape(-1) == 1]
-    good_new = next_points[status.reshape(-1) == 1]
+    good_old = points[
+        status.reshape(-1) == 1
+    ].reshape(-1, 2)
 
-    if len(good_new) < 4:
-        return None, None
+    good_new = next_points[
+        status.reshape(-1) == 1
+    ].reshape(-1, 2)
 
-    displacement = np.median(
-        good_new - good_old,
-        axis=0,
-    ).reshape(2)
+    if len(good_new) < 6:
+        return box, None
 
-    dx, dy = [
-        int(round(float(v)))
-        for v in displacement
-    ]
-
-    y1, y2, x1, x2 = box
     height, width = current_gray.shape[:2]
+    y1, y2, x1, x2 = box
 
-    updated = (
-        max(0, min(height, y1 + dy)),
-        max(0, min(height, y2 + dy)),
-        max(0, min(width, x1 + dx)),
-        max(0, min(width, x2 + dx)),
+    matrix, inliers = cv2.estimateAffinePartial2D(
+        good_old,
+        good_new,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=3.0,
     )
 
-    if not _valid_box(updated, width, height):
-        return None, None
+    updated = None
+
+    if matrix is not None:
+        corners = np.array([
+            [x1, y1, 1.0],
+            [x2, y1, 1.0],
+            [x2, y2, 1.0],
+            [x1, y2, 1.0],
+        ], dtype=np.float32)
+
+        transformed = corners @ matrix.T
+
+        nx1 = max(
+            0,
+            int(np.floor(transformed[:, 0].min())),
+        )
+        nx2 = min(
+            width,
+            int(np.ceil(transformed[:, 0].max())),
+        )
+        ny1 = max(
+            0,
+            int(np.floor(transformed[:, 1].min())),
+        )
+        ny2 = min(
+            height,
+            int(np.ceil(transformed[:, 1].max())),
+        )
+
+        candidate = (ny1, ny2, nx1, nx2)
+
+        old_w = max(1, x2 - x1)
+        old_h = max(1, y2 - y1)
+
+        scale_x = (nx2 - nx1) / old_w
+        scale_y = (ny2 - ny1) / old_h
+
+        if (
+            _valid_box(candidate, width, height)
+            and 0.70 <= scale_x <= 1.40
+            and 0.70 <= scale_y <= 1.40
+        ):
+            updated = candidate
+
+    if updated is None:
+        displacement = np.median(
+            good_new - good_old,
+            axis=0,
+        )
+
+        dx, dy = (
+            int(round(float(v)))
+            for v in displacement
+        )
+
+        updated = (
+            max(0, min(height, y1 + dy)),
+            max(0, min(height, y2 + dy)),
+            max(0, min(width, x1 + dx)),
+            max(0, min(width, x2 + dx)),
+        )
+
+        if not _valid_box(updated, width, height):
+            updated = box
 
     return (
         updated,
@@ -226,111 +303,186 @@ def _track_box(previous_gray, current_gray, box, points):
     )
 
 
-def _mouth_motion_score(previous_gray, current_gray, box):
-    """
-    Compare lower-face temporal change against upper-face change.
-    This is a heuristic, not a guaranteed speech recognizer.
-    """
+def _template_match(gray, template, speaker):
+    if template is None or template.size == 0:
+        return None, 0.0
 
-    y1, y2, x1, x2 = box
+    height, width = gray.shape[:2]
 
-    previous = previous_gray[y1:y2, x1:x2]
-    current = current_gray[y1:y2, x1:x2]
+    search_left, search_right = SPEAKER_SEARCH_X[speaker]
 
-    if previous.size == 0 or current.size == 0:
-        return 0.0
-
-    if previous.shape != current.shape:
-        return 0.0
-
-    height = current.shape[0]
-
-    if height < 20:
-        return 0.0
-
-    previous = cv2.resize(previous, (64, 64))
-    current = cv2.resize(current, (64, 64))
-
-    difference = cv2.absdiff(
-        previous,
-        current,
-    ).astype(np.float32)
-
-    upper_motion = float(np.mean(difference[:36, :]))
-    lower_motion = float(np.mean(difference[36:, :]))
-
-    return max(
-        0.0,
-        lower_motion - upper_motion * 0.65,
+    search_left = max(
+        0,
+        min(width - 1, search_left),
     )
 
+    search_right = max(
+        search_left + 1,
+        min(width, search_right),
+    )
 
-def _match_detections(tracks, detections, gray, frame_index):
-    height, width = gray.shape[:2]
-    unmatched = set(range(len(detections)))
+    search = gray[:, search_left:search_right]
+
+    best_score = -1.0
+    best_box = None
+
+    for scale in TEMPLATE_SCALES:
+        target_w = int(round(template.shape[1] * scale))
+        target_h = int(round(template.shape[0] * scale))
+
+        if target_w < 24 or target_h < 24:
+            continue
+
+        if (
+            target_w >= search.shape[1]
+            or target_h >= search.shape[0]
+        ):
+            continue
+
+        resized = cv2.resize(
+            template,
+            (target_w, target_h),
+            interpolation=(
+                cv2.INTER_AREA
+                if scale < 1
+                else cv2.INTER_CUBIC
+            ),
+        )
+
+        result = cv2.matchTemplate(
+            search,
+            resized,
+            cv2.TM_CCOEFF_NORMED,
+        )
+
+        _, score, _, location = cv2.minMaxLoc(result)
+
+        if score > best_score:
+            x1 = search_left + location[0]
+            y1 = location[1]
+
+            best_score = float(score)
+
+            best_box = (
+                y1,
+                y1 + target_h,
+                x1,
+                x1 + target_w,
+            )
+
+    if (
+        best_box is None
+        or best_score < TEMPLATE_MATCH_MIN
+    ):
+        return None, best_score
+
+    return best_box, best_score
+
+
+def _choose_sfd_detection(
+    detections,
+    current_box,
+    speaker,
+    width,
+    height,
+):
+    if not detections:
+        return None
+
+    search_left, search_right = SPEAKER_SEARCH_X[speaker]
+
+    cy = (current_box[0] + current_box[1]) / 2.0
+    cx = (current_box[2] + current_box[3]) / 2.0
+
+    max_distance = max(
+        120.0,
+        (current_box[3] - current_box[2]) * 0.55,
+    )
 
     candidates = []
 
-    for track_index, track in enumerate(tracks):
-        if track["box"] is None:
+    for detection in detections:
+        box = _to_box(detection)
+
+        center_x = (box[2] + box[3]) / 2.0
+        center_y = (box[0] + box[1]) / 2.0
+
+        if not (
+            search_left <= center_x <= search_right
+        ):
             continue
 
-        for detection_index, detection in enumerate(detections):
-            overlap = _iou(
-                track["box"],
-                _to_box(detection),
+        distance = float(
+            np.hypot(
+                center_x - cx,
+                center_y - cy,
             )
+        )
 
-            if overlap > 0.10:
-                candidates.append(
-                    (overlap, track_index, detection_index)
-                )
-
-    candidates.sort(reverse=True)
-
-    matched_tracks = set()
-
-    for _, track_index, detection_index in candidates:
-        if track_index in matched_tracks:
+        if distance > max_distance:
             continue
 
-        if detection_index not in unmatched:
-            continue
+        overlap = _iou(current_box, box)
 
-        box = _to_box(detections[detection_index])
+        score = (
+            overlap * 2.0
+            + float(detection["confidence"])
+            - distance / max_distance
+        )
 
-        track = tracks[track_index]
-        track["box"] = box
-        track["points"] = _points_for_box(gray, box)
-        track["history"][frame_index] = box
+        candidates.append((score, box))
 
-        matched_tracks.add(track_index)
-        unmatched.remove(detection_index)
+    return (
+        max(candidates, key=lambda item: item[0])[1]
+        if candidates
+        else None
+    )
 
-    # IMPORTANT:
-    # A track not matched at this keyframe must not keep its old box.
-    # Otherwise KLT may continue tracking a stale face.
-    for track_index, track in enumerate(tracks):
-        if track_index not in matched_tracks:
-            track["box"] = None
-            track["points"] = None
 
-    for detection_index in sorted(unmatched):
-        if len(tracks) >= MAX_TRACKS:
-            break
+def _blend_boxes(
+    old_box,
+    new_box,
+    width,
+    height,
+    new_weight=0.70,
+):
+    old = np.asarray(
+        old_box,
+        dtype=np.float32,
+    )
 
-        box = _to_box(detections[detection_index])
+    new = np.asarray(
+        new_box,
+        dtype=np.float32,
+    )
 
-        if not _valid_box(box, width, height):
-            continue
+    blended = np.round(
+        old * (1.0 - new_weight)
+        + new * new_weight
+    ).astype(int)
 
-        tracks.append({
-            "box": box,
-            "points": _points_for_box(gray, box),
-            "history": [None] * frame_index + [box],
-            "score": 0.0,
-            "score_samples": 0,
-        })
+    result = tuple(int(v) for v in blended)
+
+    return (
+        result
+        if _valid_box(result, width, height)
+        else new_box
+    )
+
+
+def _speaker_from_path(video_path):
+    stem = Path(video_path).stem.lower()
+
+    if stem.startswith("rohan_") or stem == "rohan":
+        return "rohan"
+
+    if stem.startswith("tarun_") or stem == "tarun":
+        return "tarun"
+
+    raise ValueError(
+        "Cannot identify speaker from normalized source filename. "
+        "Expected a rohan_* or tarun_* video path."
+    )
 
 
 def detect_speaker_boxes(
@@ -338,14 +490,28 @@ def detect_speaker_boxes(
     sfd_detector,
     universal_detector_factory,
     pads=(0, 0, 0, 0),
+    speaker=None,
 ):
     """
-    Returns one frame-aligned list of (y1,y2,x1,x2) boxes or None.
+    Build frame-aligned face boxes for the active character.
 
-    SFD runs every 10th frame.
-    Universal runs only when SFD finds fewer than two valid faces.
-    KLT tracks faces between keyframes.
+    SFD remains primary on every 10th frame.
+    Universal detection remains the fallback when SFD
+    returns fewer than two faces.
+
+    If both fail, clip-specific template matching reacquires
+    the correct face. KLT tracks between keyframes.
+
+    Rohan source: right/yellow character.
+    Tarun source: left/blue character.
     """
+
+    speaker = speaker or _speaker_from_path(video_path)
+
+    if speaker not in SPEAKER_FACE_SEEDS:
+        raise ValueError(
+            f"Unsupported speaker: {speaker}"
+        )
 
     capture = cv2.VideoCapture(str(video_path))
 
@@ -355,9 +521,12 @@ def detect_speaker_boxes(
         )
 
     universal_detector = None
-    tracks = []
     previous_gray = None
     frame_count = 0
+    current_box = None
+    points = None
+    template = None
+    result = []
 
     pady1, pady2, padx1, padx2 = pads
 
@@ -369,18 +538,92 @@ def detect_speaker_boxes(
                 break
 
             height, width = frame.shape[:2]
+
             gray = cv2.cvtColor(
                 frame,
                 cv2.COLOR_BGR2GRAY,
             )
 
-            # Keep every existing track history aligned to this frame.
-            for track in tracks:
-                track["history"].append(None)
+            if frame_count == 0:
+                seed = SPEAKER_FACE_SEEDS[speaker]
+
+                sy1, sy2, sx1, sx2 = seed
+
+                sx = width / 1280.0
+                sy = height / 720.0
+
+                current_box = (
+                    max(
+                        0,
+                        min(
+                            height,
+                            int(round(sy1 * sy)),
+                        ),
+                    ),
+                    max(
+                        0,
+                        min(
+                            height,
+                            int(round(sy2 * sy)),
+                        ),
+                    ),
+                    max(
+                        0,
+                        min(
+                            width,
+                            int(round(sx1 * sx)),
+                        ),
+                    ),
+                    max(
+                        0,
+                        min(
+                            width,
+                            int(round(sx2 * sx)),
+                        ),
+                    ),
+                )
+
+                if not _valid_box(
+                    current_box,
+                    width,
+                    height,
+                ):
+                    raise RuntimeError(
+                        f"Invalid initial face seed for "
+                        f"{speaker}: {current_box}"
+                    )
+
+                y1, y2, x1, x2 = current_box
+
+                template = gray[
+                    y1:y2,
+                    x1:x2,
+                ].copy()
+
+                points = _points_for_box(
+                    gray,
+                    current_box,
+                )
+
+            else:
+                tracked_box, tracked_points = _track_box(
+                    previous_gray,
+                    gray,
+                    current_box,
+                    points,
+                )
+
+                current_box = tracked_box
+                points = tracked_points
+
+                if points is None or len(points) < 6:
+                    points = _points_for_box(
+                        gray,
+                        current_box,
+                    )
 
             keyframe = (
                 frame_count % KEYFRAME_INTERVAL == 0
-                or previous_gray is None
             )
 
             if keyframe:
@@ -395,7 +638,9 @@ def detect_speaker_boxes(
                             universal_detector_factory()
                         )
 
-                    fallback = universal_detector.detect(frame)
+                    fallback = universal_detector.detect(
+                        frame
+                    )
 
                     detections.extend(fallback)
 
@@ -406,52 +651,102 @@ def detect_speaker_boxes(
                         flush=True,
                     )
 
-                # NMS must run for SFD-only detections too.
                 detections = _nms(detections)
 
-                _match_detections(
-                    tracks,
+                detector_box = _choose_sfd_detection(
                     detections,
-                    gray,
-                    frame_count,
+                    current_box,
+                    speaker,
+                    width,
+                    height,
                 )
 
-            else:
-                for track in tracks:
-                    if track["box"] is None:
-                        continue
-
-                    new_box, new_points = _track_box(
-                        previous_gray,
-                        gray,
-                        track["box"],
-                        track["points"],
+                if detector_box is not None:
+                    current_box = _blend_boxes(
+                        current_box,
+                        detector_box,
+                        width,
+                        height,
+                        new_weight=0.70,
                     )
 
-                    if new_box is None:
-                        track["box"] = None
-                        track["points"] = None
-                        continue
-
-                    track["box"] = new_box
-                    track["points"] = new_points
-                    track["history"][frame_count] = new_box
-
-            if previous_gray is not None:
-                for track in tracks:
-                    box = track["history"][frame_count]
-
-                    if box is None:
-                        continue
-
-                    score = _mouth_motion_score(
-                        previous_gray,
-                        gray,
-                        box,
+                    print(
+                        f"[face-detection] frame={frame_count} "
+                        f"speaker={speaker} matched SFD/Universal box",
+                        flush=True,
                     )
 
-                    track["score"] += score
-                    track["score_samples"] += 1
+                else:
+                    template_box, template_score = _template_match(
+                        gray,
+                        template,
+                        speaker,
+                    )
+
+                    if template_box is not None:
+                        current_box = template_box
+
+                        if template_score >= TEMPLATE_UPDATE_MIN:
+                            y1, y2, x1, x2 = current_box
+
+                            patch = gray[
+                                y1:y2,
+                                x1:x2,
+                            ]
+
+                            if patch.size:
+                                adapted = cv2.resize(
+                                    patch,
+                                    (
+                                        template.shape[1],
+                                        template.shape[0],
+                                    ),
+                                    interpolation=cv2.INTER_AREA,
+                                )
+
+                                template = cv2.addWeighted(
+                                    template,
+                                    0.85,
+                                    adapted,
+                                    0.15,
+                                    0,
+                                )
+
+                        print(
+                            f"[face-template] frame={frame_count} "
+                            f"speaker={speaker} "
+                            f"score={template_score:.3f}",
+                            flush=True,
+                        )
+
+                    else:
+                        print(
+                            f"[face-template] frame={frame_count} "
+                            f"speaker={speaker} no confident match "
+                            f"(score={template_score:.3f}); "
+                            f"retaining tracked box",
+                            flush=True,
+                        )
+
+                points = _points_for_box(
+                    gray,
+                    current_box,
+                )
+
+            y1, y2, x1, x2 = current_box
+
+            padded = (
+                max(0, y1 - int(pady1)),
+                min(height, y2 + int(pady2)),
+                max(0, x1 - int(padx1)),
+                min(width, x2 + int(padx2)),
+            )
+
+            result.append(
+                padded
+                if _valid_box(padded, width, height)
+                else None
+            )
 
             previous_gray = gray
             frame_count += 1
@@ -464,88 +759,22 @@ def detect_speaker_boxes(
             f"No frames found in {video_path}"
         )
 
-    if not tracks:
-        print(
-            f"[face-detection] No face tracks found: {video_path}",
-            flush=True,
-        )
-        return [None] * frame_count
-
-    for track in tracks:
-        track["history"] = (
-            track["history"][:frame_count]
-            + [None] * max(
-                0,
-                frame_count - len(track["history"]),
-            )
-        )
-
-    def average_score(track):
-        samples = track["score_samples"]
-
-        if samples <= 0:
-            return 0.0
-
-        return track["score"] / samples
-
-    ranked = sorted(
-        tracks,
-        key=average_score,
-        reverse=True,
-    )
-
-    selected = ranked[0]
-
-    best_score = average_score(selected)
-    second_score = (
-        average_score(ranked[1])
-        if len(ranked) > 1
-        else 0.0
-    )
-
-    margin = best_score - second_score
-
-    print(
-        "[speaker-selection] "
-        f"best_motion={best_score:.4f} "
-        f"second_motion={second_score:.4f} "
-        f"margin={margin:.4f} "
-        f"track_count={len(tracks)}",
-        flush=True,
-    )
-
-    if not any(
-        box is not None
-        for box in selected["history"]
-    ):
-        return [None] * frame_count
-
-    result = []
-
-    for box in selected["history"]:
-        if box is None:
-            result.append(None)
-            continue
-
-        y1, y2, x1, x2 = box
-
-        padded = (
-            max(0, y1 - pady1),
-            min(height, y2 + pady2),
-            max(0, x1 - padx1),
-            min(width, x2 + padx2),
-        )
-
-        result.append(
-            padded
-            if _valid_box(padded, width, height)
-            else None
-        )
-
     if len(result) != frame_count:
         raise RuntimeError(
-            "Internal tracking alignment error: "
+            "Face-coordinate alignment error: "
             f"{len(result)} boxes for {frame_count} frames."
         )
+
+    missing = sum(
+        box is None
+        for box in result
+    )
+
+    print(
+        f"[speaker-selection] speaker={speaker} "
+        f"frames={frame_count} missing={missing} "
+        f"keyframe_interval={KEYFRAME_INTERVAL}",
+        flush=True,
+    )
 
     return result
