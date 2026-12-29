@@ -1,6 +1,5 @@
-
 #!/usr/bin/env python3
-"""Two-speaker podcast renderer with phased TTS, lip-sync and zoom processing."""
+"""Two-speaker podcast renderer with phased TTS, lip-sync, zoom and visual effects."""
 
 from __future__ import annotations
 
@@ -57,7 +56,8 @@ ZOOM_INTERVAL = 60.0
 ZOOM_AMOUNT = 1.08
 ZOOM_SPEED = 0.00002
 
-CACHE_VERSION = "podcast-phased-cache-v4"
+# Bump version so previous start-from-zero lip-sync cache is not reused.
+CACHE_VERSION = "podcast-phased-cache-v5-offset-effects"
 KOKORO_MODEL = "hexgrad/Kokoro-82M"
 WAV2LIP_MODEL = "wav2lip_gan"
 
@@ -495,7 +495,7 @@ def generate_all_audio(
 ) -> list[Path]:
     log("")
     log("=" * 60)
-    log("PHASE 1/3: GENERATING ALL DIALOGUE AUDIO")
+    log("PHASE 1/4: GENERATING ALL DIALOGUE AUDIO")
     log("=" * 60)
 
     audio_files: list[Path] = []
@@ -530,6 +530,7 @@ def generate_all_audio(
 def lipsync_signature(
     speaker: str,
     audio_path: Path,
+    source_offset_frames: int = 0,
 ) -> str:
     source_video = (
         ROHAN_VIDEO
@@ -558,6 +559,7 @@ def lipsync_signature(
         "pads": [0, 0, 0, 0],
         "target_face_side": target_face_side,
         "face_selection": "two-highest-confidence-horizontal-v1",
+        "source_offset_frames": int(source_offset_frames),
         "nosmooth": True,
     })
 
@@ -566,6 +568,8 @@ def make_lipsync(
     speaker: str,
     audio_path: Path,
 ) -> Path:
+    """Legacy single-task helper. The active pipeline uses wav2lip_batch.py."""
+
     source_video = (
         ROHAN_VIDEO
         if speaker == "rohan"
@@ -575,6 +579,7 @@ def make_lipsync(
     sig = lipsync_signature(
         speaker,
         audio_path,
+        0,
     )
 
     output_path = LIPSYNC_CACHE / f"{sig}.mp4"
@@ -595,7 +600,7 @@ def make_lipsync(
 
     log(
         f"[lipsync-cache] MISS speaker={speaker}; "
-        "running Wav2Lip"
+        "running legacy Wav2Lip helper"
     )
 
     LIPSYNC_CACHE.mkdir(
@@ -604,7 +609,6 @@ def make_lipsync(
     )
 
     looped = TEMP / f"{speaker}_loop_{sig[:12]}.mp4"
-
     temporary_output = (
         LIPSYNC_CACHE / f"{sig}.building.mp4"
     )
@@ -651,7 +655,7 @@ def make_lipsync(
                 str(audio_path),
                 "--outfile",
                 str(temporary_output),
-                "--pads", "0", "20", "0", "0",
+                "--pads", "0", "0", "0", "0",
                 "--nosmooth",
             ],
             f"Wav2Lip {speaker}",
@@ -684,8 +688,8 @@ def generate_all_lipsync(
 ) -> list[Path]:
     log("")
     log("=" * 60)
-    log("PHASE 2/3: GENERATING ALL LIP-SYNC VIDEOS")
-    log("OPTIMIZED: ONE MODEL LOAD FOR ALL PENDING TURNS")
+    log("PHASE 2/4: GENERATING ALL LIP-SYNC VIDEOS")
+    log("ONE MODEL LOAD; INDEPENDENT SPEAKER SOURCE OFFSETS")
     log("=" * 60)
 
     if len(turns) != len(audio_files):
@@ -696,18 +700,40 @@ def generate_all_lipsync(
     lipsync_files: list[Path | None] = [None] * len(turns)
     pending_tasks: list[dict[str, Any]] = []
 
+    speaker_offsets = {
+        "rohan": 0,
+        "tarun": 0,
+    }
+
+    source_frame_counts = {
+        "rohan": max(1, round(duration(ROHAN_VIDEO) * FPS)),
+        "tarun": max(1, round(duration(TARUN_VIDEO) * FPS)),
+    }
+
     for index, (turn, audio_path) in enumerate(
         zip(turns, audio_files)
     ):
         speaker = turn["speaker"]
 
+        if speaker not in speaker_offsets:
+            raise ValueError(
+                f"Unknown speaker in turn {index + 1}: {speaker}"
+            )
+
+        expected = duration(audio_path)
+        source_frame_count = source_frame_counts[speaker]
+
+        source_offset_frames = (
+            speaker_offsets[speaker] % source_frame_count
+        )
+
         sig = lipsync_signature(
             speaker,
             audio_path,
+            source_offset_frames,
         )
 
         output_path = LIPSYNC_CACHE / f"{sig}.mp4"
-        expected = duration(audio_path)
 
         if cache_hit(
             output_path,
@@ -718,40 +744,47 @@ def generate_all_lipsync(
         ):
             log(
                 f"[lipsync-cache] HIT {index + 1}/{len(turns)} "
-                f"speaker={speaker} key={sig[:12]}"
+                f"speaker={speaker} "
+                f"offset={source_offset_frames / FPS:.2f}s "
+                f"key={sig[:12]}"
             )
 
             lipsync_files[index] = output_path
-            continue
 
-        source_video = (
-            ROHAN_VIDEO
-            if speaker == "rohan"
-            else TARUN_VIDEO
-        )
+        else:
+            source_video = (
+                ROHAN_VIDEO
+                if speaker == "rohan"
+                else TARUN_VIDEO
+            )
 
-        looped = TEMP / (
-            f"{speaker}_loop_{sig[:12]}.mp4"
-        )
+            looped = TEMP / (
+                f"{speaker}_loop_{sig[:12]}.mp4"
+            )
 
-        building_output = (
-            LIPSYNC_CACHE / f"{sig}.building.mp4"
-        )
+            building_output = (
+                LIPSYNC_CACHE / f"{sig}.building.mp4"
+            )
 
-        looped.unlink(missing_ok=True)
-        building_output.unlink(missing_ok=True)
+            looped.unlink(missing_ok=True)
+            building_output.unlink(missing_ok=True)
 
-        pending_tasks.append({
-            "index": index,
-            "speaker": speaker,
-            "source_video": str(source_video),
-            "audio": str(audio_path),
-            "looped": str(looped),
-            "building_output": str(building_output),
-            "output": str(output_path),
-            "signature": sig,
-            "expected_duration": expected,
-        })
+            pending_tasks.append({
+                "index": index,
+                "speaker": speaker,
+                "source_video": str(source_video),
+                "audio": str(audio_path),
+                "looped": str(looped),
+                "building_output": str(building_output),
+                "output": str(output_path),
+                "signature": sig,
+                "expected_duration": expected,
+                "source_offset_frames": source_offset_frames,
+            })
+
+        # Advance the active speaker even on a cache hit.
+        # The other speaker's source position remains unchanged.
+        speaker_offsets[speaker] += round(expected * FPS)
 
     log(
         f"[lipsync] Cache hits: "
@@ -886,6 +919,21 @@ def generate_all_lipsync(
 # ASSEMBLE ALL DIALOGUE BEFORE ZOOM
 # ============================================================
 
+def calculate_transition_duration(clips: list[Path]) -> float:
+    if len(clips) < 2:
+        return 0.0
+
+    lengths = [
+        duration(path)
+        for path in clips
+    ]
+
+    return min(
+        TRANSITION,
+        min(lengths) / 3.0,
+    )
+
+
 def assemble_video(clips: list[Path]) -> None:
     if not clips:
         raise RuntimeError(
@@ -903,7 +951,7 @@ def assemble_video(clips: list[Path]) -> None:
 
     transition = min(
         TRANSITION,
-        min(lengths) / 3,
+        min(lengths) / 3.0,
     )
 
     inputs: list[str] = []
@@ -1112,7 +1160,7 @@ def concat_zoom_segments(
 def apply_zoom_every_minute() -> None:
     log("")
     log("=" * 60)
-    log("PHASE 3/3: APPLYING ZOOM EVERY 60 SECONDS")
+    log("PHASE 3/4: APPLYING ZOOM EVERY 60 SECONDS")
     log("=" * 60)
 
     if not valid_media(
@@ -1289,6 +1337,25 @@ def main() -> None:
 
     # PHASE 3: Zoom only after complete video assembly.
     apply_zoom_every_minute()
+
+    # PHASE 4: Apply the visual package to the completed video.
+    from visual_effects import render_visual_effects
+
+    transition_duration = calculate_transition_duration(
+        lipsync_files
+    )
+
+    log("")
+    log("[visual-effects] Applying cinematic grade, billboards and stickers.")
+
+    render_visual_effects(
+        video_path=FINAL,
+        output_path=FINAL,
+        turns=turns,
+        audio_files=audio_files,
+        audio_duration=duration,
+        transition_duration=transition_duration,
+    )
 
     validate_output()
 
