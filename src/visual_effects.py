@@ -1,325 +1,16 @@
 from __future__ import annotations
 
 import math
-import re
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 
 
 FPS = 25
 
-STICKER_DURATION = 1.8
-STICKER_GAP = 0.15
-
 BILLBOARD_DURATION = 1.35
-
-FONT_CACHE: dict[str, ImageFont.FreeTypeFont] = {}
-
-ENGLISH_OBJECTS = {
-    "phone", "mobile", "laptop", "computer", "camera",
-    "microphone", "mic", "book", "pen", "paper",
-    "car", "bike", "bicycle", "bus", "train", "plane",
-    "chair", "table", "door", "window", "house", "home",
-    "bottle", "cup", "glass", "key", "bag", "watch",
-    "clock", "shoes", "shirt", "clothes", "guitar",
-    "television", "tv", "screen", "bulb", "light",
-    "tree", "flower", "river", "mountain", "road",
-    "bridge", "boat", "ship", "wallet", "money",
-    "coin", "helmet", "mirror", "bed", "sofa",
-    "fan", "notebook", "bottle", "camera", "car",
-}
-
-HINDI_OBJECTS = {
-    "फोन", "मोबाइल", "लैपटॉप", "कंप्यूटर", "कैमरा",
-    "माइक", "माइक्रोफोन", "किताब", "पुस्तक", "कलम",
-    "पेन", "कागज", "गाड़ी", "कार", "बाइक",
-    "साइकिल", "बस", "ट्रेन", "हवाईजहाज", "कुर्सी",
-    "मेज", "दरवाजा", "खिड़की", "घर", "बोतल",
-    "गिलास", "चाबी", "बैग", "घड़ी", "जूते",
-    "कपड़े", "गिटार", "टीवी", "स्क्रीन", "बल्ब",
-    "पेड़", "फूल", "नदी", "पहाड़", "सड़क",
-    "पुल", "नाव", "जहाज", "बटुआ", "पैसा",
-    "सिक्का", "हेलमेट", "आईना", "बिस्तर",
-    "पंखा", "मकान", "दरवाज़ा",
-}
-
-
-def _font_path(language: str) -> str:
-    if language == "hindi":
-        queries = (
-            "Noto Sans Devanagari:style=Bold",
-            "Noto Sans Devanagari",
-        )
-        required_name = "Devanagari"
-    else:
-        queries = (
-            "Montserrat:style=ExtraBold",
-            "Montserrat:style=Black",
-        )
-        required_name = "Montserrat"
-
-    for query in queries:
-        result = subprocess.run(
-            ["fc-match", "-f", "%{file}", query],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        candidate = result.stdout.strip()
-
-        if (
-            candidate
-            and Path(candidate).is_file()
-            and required_name.lower() in candidate.lower()
-        ):
-            return candidate
-
-    raise RuntimeError(
-        f"Required sticker font is not installed: {required_name}"
-    )
-
-
-def _get_font(language: str, size: int) -> ImageFont.FreeTypeFont:
-    key = f"{language}:{size}"
-
-    if key not in FONT_CACHE:
-        FONT_CACHE[key] = ImageFont.truetype(
-            _font_path(language),
-            size,
-        )
-
-    return FONT_CACHE[key]
-
-
-def filter_object_candidates(
-    text: str,
-) -> list[tuple[str, str, int]]:
-    """
-    Return known concrete object words with their character positions.
-    """
-
-    results = []
-
-    tokens = re.finditer(
-        r"[A-Za-z]+|[\u0900-\u097F]+",
-        text,
-    )
-
-    for match in tokens:
-        word = match.group(0)
-        lower = word.lower()
-
-        if lower in ENGLISH_OBJECTS:
-            results.append((
-                word,
-                "english",
-                match.start(),
-            ))
-
-        elif word in HINDI_OBJECTS:
-            results.append((
-                word,
-                "hindi",
-                match.start(),
-            ))
-
-    return results
-
-
-def extract_object_words(
-    turns: list[dict[str, str]],
-    audio_files: list[Path],
-    audio_duration,
-    transition_duration: float = 0.0,
-) -> list[dict[str, Any]]:
-    """
-    Estimate sticker timestamps from word position in each dialogue.
-    Account for the same crossfade overlap used by video assembly.
-    """
-
-    if len(turns) != len(audio_files):
-        raise RuntimeError(
-            "Sticker scheduling: turn/audio count mismatch."
-        )
-
-    events: list[dict[str, Any]] = []
-    timeline = 0.0
-    last_end = -STICKER_GAP
-
-    for turn_index, (turn, audio_path) in enumerate(
-        zip(turns, audio_files)
-    ):
-        text = turn["text"]
-        length = float(audio_duration(audio_path))
-
-        if length <= 0:
-            raise RuntimeError(
-                f"Invalid dialogue audio duration: {audio_path}"
-            )
-
-        candidates = filter_object_candidates(text)
-
-        for word, language, char_position in candidates:
-            fraction = char_position / max(1, len(text))
-
-            proposed_start = (
-                timeline + fraction * length
-            )
-
-            start = max(
-                proposed_start,
-                last_end + STICKER_GAP,
-            )
-
-            dialogue_end = timeline + length
-
-            if start >= dialogue_end:
-                continue
-
-            end = min(
-                start + STICKER_DURATION,
-                dialogue_end,
-            )
-
-            if end <= start:
-                continue
-
-            events.append({
-                "word": word,
-                "language": language,
-                "start": start,
-                "end": end,
-                "turn_index": turn_index,
-            })
-
-            last_end = end
-
-        # The next dialogue begins before the current one fully ends
-        # by exactly the assembly crossfade duration.
-        timeline += length
-
-        if turn_index < len(turns) - 1:
-            timeline -= max(
-                0.0,
-                transition_duration,
-            )
-
-    return events
-
-
-def create_text_sticker(
-    frame: np.ndarray,
-    word: str,
-    language: str,
-    progress: float,
-) -> np.ndarray:
-    """
-    Draw a slide-in / hold / slide-out text sticker.
-    """
-
-    height, width = frame.shape[:2]
-
-    progress = max(
-        0.0,
-        min(1.0, progress),
-    )
-
-    font = _get_font(language, 64)
-
-    text_image = Image.new(
-        "RGBA",
-        (width, height),
-        (0, 0, 0, 0),
-    )
-
-    draw = ImageDraw.Draw(text_image)
-
-    bounds = draw.textbbox(
-        (0, 0),
-        word,
-        font=font,
-        stroke_width=1,
-    )
-
-    text_width = bounds[2] - bounds[0]
-    text_height = bounds[3] - bounds[1]
-
-    padding_x = 34
-    padding_y = 22
-
-    sticker_width = text_width + padding_x * 2
-    sticker_height = text_height + padding_y * 2
-
-    final_x = (width - sticker_width) // 2
-
-    if progress < 0.22:
-        slide = 1.0 - progress / 0.22
-        x = int(width + slide * sticker_width)
-
-    elif progress > 0.82:
-        slide = (progress - 0.82) / 0.18
-        x = int(final_x + slide * sticker_width)
-
-    else:
-        x = final_x
-
-    y = height - sticker_height - 75
-
-    draw.rounded_rectangle(
-        (
-            x,
-            y,
-            x + sticker_width,
-            y + sticker_height,
-        ),
-        radius=22,
-        fill=(12, 17, 27, 225),
-        outline=(255, 255, 255, 235),
-        width=3,
-    )
-
-    draw.text(
-        (
-            x + padding_x,
-            y + padding_y - bounds[1],
-        ),
-        word,
-        font=font,
-        fill=(255, 255, 255, 255),
-        stroke_width=1,
-        stroke_fill=(0, 0, 0, 255),
-    )
-
-    overlay = np.asarray(text_image)
-
-    alpha = (
-        overlay[:, :, 3:4].astype(np.float32) / 255.0
-    )
-
-    base = frame.astype(np.float32)
-
-    # PIL stores RGB; OpenCV frame is BGR.
-    sticker = (
-        overlay[:, :, :3][:, :, ::-1]
-        .astype(np.float32)
-    )
-
-    result = (
-        base * (1.0 - alpha)
-        + sticker * alpha
-    )
-
-    return np.clip(
-        result,
-        0,
-        255,
-    ).astype(np.uint8)
 
 
 def calculate_billboard_timestamps(
@@ -480,41 +171,12 @@ def apply_cinematic_filter(
     )
 
 
-def animate_text_stickers(
-    frame: np.ndarray,
-    timestamp: float,
-    events: list[dict[str, Any]],
-) -> np.ndarray:
-    for event in events:
-        if event["start"] <= timestamp <= event["end"]:
-            progress = (
-                timestamp - event["start"]
-            ) / max(
-                0.001,
-                event["end"] - event["start"],
-            )
-
-            return create_text_sticker(
-                frame,
-                event["word"],
-                event["language"],
-                progress,
-            )
-
-    return frame
-
-
 def render_visual_effects(
     video_path: Path,
     output_path: Path,
-    turns: list[dict[str, str]],
-    audio_files: list[Path],
-    audio_duration,
-    transition_duration: float = 0.0,
 ) -> None:
     """
-    Render the complete video once:
-    three billboard moments, sequential stickers and one grade.
+    Apply the retained billboard moments and cinematic grade.
     Original assembled audio is copied without re-encoding.
     """
 
@@ -540,13 +202,6 @@ def render_visual_effects(
         )
 
     total_duration = frame_count / fps
-
-    sticker_events = extract_object_words(
-        turns,
-        audio_files,
-        audio_duration,
-        transition_duration,
-    )
 
     billboard_times = calculate_billboard_timestamps(
         total_duration
@@ -602,14 +257,7 @@ def render_visual_effects(
                     )
                     break
 
-            # Only one sticker is displayed at a time.
-            frame = animate_text_stickers(
-                frame,
-                timestamp,
-                sticker_events,
-            )
-
-            # Grade the complete frame, including sticker overlays.
+            # Apply the same cinematic grade to every frame.
             frame = apply_cinematic_filter(frame)
 
             writer.write(frame)
@@ -670,7 +318,6 @@ def render_visual_effects(
 
     print(
         f"[visual-effects] Complete: {frame_index} frames; "
-        f"{len(sticker_events)} object stickers; "
-        f"{len(billboard_times)} billboard moments.",
+        f"{len(billboard_times)} billboard moments; cinematic grade applied.",
         flush=True,
     )
