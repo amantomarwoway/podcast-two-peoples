@@ -11,3 +11,4 @@ transformers==4.56.2
 opencv-python-headless==4.10.0.84
 librosa==0.10.2.post1
 numba==0.60.0
+ultralytics==8.4.264
