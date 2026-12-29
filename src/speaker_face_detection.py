@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 from typing import Any
@@ -11,8 +12,7 @@ MIN_CONFIDENCE = 0.50
 MAX_TRACKS = 4
 TRACK_POINTS = 30
 
-# New detection/tracking algorithm version.
-ALGORITHM_VERSION = "sfd-universal-klt-mouth-motion-v1"
+ALGORITHM_VERSION = "sfd-universal-klt-mouth-motion-v2"
 
 
 def _valid_box(box, width, height) -> bool:
@@ -202,7 +202,10 @@ def _track_box(previous_gray, current_gray, box, points):
         axis=0,
     ).reshape(2)
 
-    dx, dy = [int(round(float(v))) for v in displacement]
+    dx, dy = [
+        int(round(float(v)))
+        for v in displacement
+    ]
 
     y1, y2, x1, x2 = box
     height, width = current_gray.shape[:2]
@@ -217,7 +220,10 @@ def _track_box(previous_gray, current_gray, box, points):
     if not _valid_box(updated, width, height):
         return None, None
 
-    return updated, good_new.reshape(-1, 1, 2).astype(np.float32)
+    return (
+        updated,
+        good_new.reshape(-1, 1, 2).astype(np.float32),
+    )
 
 
 def _mouth_motion_score(previous_gray, current_gray, box):
@@ -245,20 +251,24 @@ def _mouth_motion_score(previous_gray, current_gray, box):
     previous = cv2.resize(previous, (64, 64))
     current = cv2.resize(current, (64, 64))
 
-    difference = cv2.absdiff(previous, current).astype(np.float32)
+    difference = cv2.absdiff(
+        previous,
+        current,
+    ).astype(np.float32)
 
     upper_motion = float(np.mean(difference[:36, :]))
     lower_motion = float(np.mean(difference[36:, :]))
 
-    # Mouth/lower-face movement relative to general head movement.
-    return max(0.0, lower_motion - upper_motion * 0.65)
+    return max(
+        0.0,
+        lower_motion - upper_motion * 0.65,
+    )
 
 
 def _match_detections(tracks, detections, gray, frame_index):
     height, width = gray.shape[:2]
     unmatched = set(range(len(detections)))
 
-    # Match strongest IoU first.
     candidates = []
 
     for track_index, track in enumerate(tracks):
@@ -296,6 +306,14 @@ def _match_detections(tracks, detections, gray, frame_index):
 
         matched_tracks.add(track_index)
         unmatched.remove(detection_index)
+
+    # IMPORTANT:
+    # A track not matched at this keyframe must not keep its old box.
+    # Otherwise KLT may continue tracking a stale face.
+    for track_index, track in enumerate(tracks):
+        if track_index not in matched_tracks:
+            track["box"] = None
+            track["points"] = None
 
     for detection_index in sorted(unmatched):
         if len(tracks) >= MAX_TRACKS:
@@ -351,9 +369,12 @@ def detect_speaker_boxes(
                 break
 
             height, width = frame.shape[:2]
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray = cv2.cvtColor(
+                frame,
+                cv2.COLOR_BGR2GRAY,
+            )
 
-            # Keep every track history aligned to the current frame.
+            # Keep every existing track history aligned to this frame.
             for track in tracks:
                 track["history"].append(None)
 
@@ -376,9 +397,7 @@ def detect_speaker_boxes(
 
                     fallback = universal_detector.detect(frame)
 
-                    detections = _nms(
-                        detections + fallback
-                    )
+                    detections.extend(fallback)
 
                     print(
                         f"[face-detection] frame={frame_count} "
@@ -386,6 +405,9 @@ def detect_speaker_boxes(
                         f"returned {len(fallback)} candidates",
                         flush=True,
                     )
+
+                # NMS must run for SFD-only detections too.
+                detections = _nms(detections)
 
                 _match_detections(
                     tracks,
@@ -415,7 +437,6 @@ def detect_speaker_boxes(
                     track["points"] = new_points
                     track["history"][frame_count] = new_box
 
-            # Score lower-face temporal motion for each active track.
             if previous_gray is not None:
                 for track in tracks:
                     box = track["history"][frame_count]
@@ -450,7 +471,6 @@ def detect_speaker_boxes(
         )
         return [None] * frame_count
 
-    # Pad every track history to the exact video frame count.
     for track in tracks:
         track["history"] = (
             track["history"][:frame_count]
@@ -494,8 +514,10 @@ def detect_speaker_boxes(
         flush=True,
     )
 
-    # Do not silently choose a face if there is no usable tracking data.
-    if not any(box is not None for box in selected["history"]):
+    if not any(
+        box is not None
+        for box in selected["history"]
+    ):
         return [None] * frame_count
 
     result = []
@@ -515,7 +537,9 @@ def detect_speaker_boxes(
         )
 
         result.append(
-            padded if _valid_box(padded, width, height) else None
+            padded
+            if _valid_box(padded, width, height)
+            else None
         )
 
     if len(result) != frame_count:
