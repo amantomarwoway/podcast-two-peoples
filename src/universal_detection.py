@@ -1,40 +1,24 @@
-
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-MODEL_CACHE = ROOT / "temp" / "cache" / "ultralytics"
-
-MODEL_NAME = "yolov8s-worldv2.pt"
-CONFIDENCE = 0.15
-IMAGE_SIZE = 640
-
-PROMPTS = [
-    "human face",
-    "person head",
-    "cartoon face",
-    "animated character face",
-    "3D character face",
-    "robot face",
-    "puppet face",
-    "animal face",
-]
+import cv2
+import numpy as np
 
 
 class UniversalFaceDetector:
-    """Lazy-loaded CPU fallback detector for missed SFD faces."""
+    """
+    Lazy-loaded YOLO-World fallback.
 
-    def __init__(self) -> None:
-        MODEL_CACHE.mkdir(parents=True, exist_ok=True)
+    SFD is always the primary detector. This class is instantiated
+    only when the primary detector fails to provide enough faces.
+    """
 
-        os.environ.setdefault(
-            "YOLO_CONFIG_DIR",
-            str(MODEL_CACHE / "config"),
-        )
+    MODEL_NAME = "yolov8s-worldv2.pt"
+    CONFIDENCE = 0.20
 
+    def __init__(self, device: str = "cpu"):
+        self.device = device
         self.model = None
 
     def _load(self) -> None:
@@ -45,65 +29,70 @@ class UniversalFaceDetector:
             from ultralytics import YOLOWorld
         except ImportError as exc:
             raise RuntimeError(
-                "Universal detector requires ultralytics. "
-                "Install the project requirements."
+                "Universal detector requires ultralytics."
             ) from exc
 
-        model_path = MODEL_CACHE / MODEL_NAME
+        self.model = YOLOWorld(self.MODEL_NAME)
 
-        # Ultralytics downloads the model automatically if it
-        # is not already available in its configured cache.
-        self.model = YOLOWorld(
-            str(model_path) if model_path.is_file() else MODEL_NAME
-        )
+        # These are open-vocabulary object prompts, not a
+        # dedicated face-classification model.
+        self.model.set_classes([
+            "human face",
+            "person's face",
+            "cartoon face",
+            "animated character face",
+        ])
 
-        self.model.set_classes(PROMPTS)
-
-    def detect(self, frame: Any) -> list[dict[str, Any]]:
+    def detect(self, frame: np.ndarray) -> list[dict[str, Any]]:
         if frame is None or frame.size == 0:
             return []
 
         self._load()
 
-        results = self.model.predict(
+        result = self.model.predict(
             source=frame,
-            imgsz=IMAGE_SIZE,
-            conf=CONFIDENCE,
-            iou=0.50,
-            device="cpu",
-            max_det=20,
+            conf=self.CONFIDENCE,
+            device=self.device,
             verbose=False,
-        )
+        )[0]
 
-        detections: list[dict[str, Any]] = []
-
-        if not results:
-            return detections
-
-        result = results[0]
+        detections = []
 
         if result.boxes is None:
             return detections
 
-        names = result.names
+        height, width = frame.shape[:2]
 
         for item in result.boxes:
-            try:
-                x1, y1, x2, y2 = (
-                    float(value)
-                    for value in item.xyxy[0].tolist()
-                )
+            coords = item.xyxy[0].cpu().numpy()
 
-                confidence = float(item.conf[0].item())
-                class_id = int(item.cls[0].item())
+            x1, y1, x2, y2 = [
+                int(round(float(value)))
+                for value in coords
+            ]
 
-            except (TypeError, ValueError, IndexError):
+            x1 = max(0, min(width, x1))
+            x2 = max(0, min(width, x2))
+            y1 = max(0, min(height, y1))
+            y2 = max(0, min(height, y2))
+
+            confidence = float(item.conf[0].cpu().item())
+
+            if x2 <= x1 or y2 <= y1:
                 continue
 
-            if confidence < CONFIDENCE:
+            # Reject extremely small or implausibly large boxes.
+            box_width = x2 - x1
+            box_height = y2 - y1
+
+            if box_width < 24 or box_height < 24:
                 continue
 
-            label = str(names.get(class_id, "unknown"))
+            if box_width > width * 0.75:
+                continue
+
+            if box_height > height * 0.75:
+                continue
 
             detections.append({
                 "x1": x1,
@@ -111,7 +100,7 @@ class UniversalFaceDetector:
                 "x2": x2,
                 "y2": y2,
                 "confidence": confidence,
-                "label": label,
+                "source": "universal",
             })
 
         return detections
