@@ -1,4 +1,4 @@
-
+```python
 from __future__ import annotations
 
 from pathlib import Path
@@ -13,7 +13,7 @@ MIN_CONFIDENCE = 0.50
 MAX_TRACKS = 1
 TRACK_POINTS = 100
 
-ALGORITHM_VERSION = "sfd-universal-template-klt-speaker-roi-v3"
+ALGORITHM_VERSION = "sfd-universal-template-klt-speaker-roi-v4-stabilized"
 
 # Normalized 1280x720 coordinates: (y1, y2, x1, x2)
 # Rohan = right/yellow character
@@ -190,6 +190,8 @@ def _points_for_box(gray, box):
 
 
 def _track_box(previous_gray, current_gray, box, points):
+    """Track a face box while rejecting implausible frame-to-frame jumps."""
+
     if points is None or len(points) < 6:
         return box, None
 
@@ -211,19 +213,19 @@ def _track_box(previous_gray, current_gray, box, points):
     if next_points is None or status is None:
         return box, None
 
-    good_old = points[
-        status.reshape(-1) == 1
-    ].reshape(-1, 2)
-
-    good_new = next_points[
-        status.reshape(-1) == 1
-    ].reshape(-1, 2)
+    good_mask = status.reshape(-1) == 1
+    good_old = points[good_mask].reshape(-1, 2)
+    good_new = next_points[good_mask].reshape(-1, 2)
 
     if len(good_new) < 6:
         return box, None
 
     height, width = current_gray.shape[:2]
     y1, y2, x1, x2 = box
+    old_w = max(1, x2 - x1)
+    old_h = max(1, y2 - y1)
+    max_dx = max(4.0, old_w * 0.08)
+    max_dy = max(4.0, old_h * 0.08)
 
     matrix, inliers = cv2.estimateAffinePartial2D(
         good_old,
@@ -234,68 +236,52 @@ def _track_box(previous_gray, current_gray, box, points):
 
     updated = None
 
-    if matrix is not None:
-        corners = np.array([
-            [x1, y1, 1.0],
-            [x2, y1, 1.0],
-            [x2, y2, 1.0],
-            [x1, y2, 1.0],
-        ], dtype=np.float32)
-
-        transformed = corners @ matrix.T
-
-        nx1 = max(
-            0,
-            int(np.floor(transformed[:, 0].min())),
-        )
-        nx2 = min(
-            width,
-            int(np.ceil(transformed[:, 0].max())),
-        )
-        ny1 = max(
-            0,
-            int(np.floor(transformed[:, 1].min())),
-        )
-        ny2 = min(
-            height,
-            int(np.ceil(transformed[:, 1].max())),
+    if matrix is not None and np.all(np.isfinite(matrix)):
+        inlier_ratio = (
+            float(np.count_nonzero(inliers)) / len(inliers)
+            if inliers is not None and len(inliers)
+            else 0.0
         )
 
-        candidate = (ny1, ny2, nx1, nx2)
+        if inlier_ratio >= 0.45:
+            corners = np.array([
+                [x1, y1, 1.0],
+                [x2, y1, 1.0],
+                [x2, y2, 1.0],
+                [x1, y2, 1.0],
+            ], dtype=np.float32)
+            transformed = corners @ matrix.T
 
-        old_w = max(1, x2 - x1)
-        old_h = max(1, y2 - y1)
+            nx1 = max(0, int(np.floor(transformed[:, 0].min())))
+            nx2 = min(width, int(np.ceil(transformed[:, 0].max())))
+            ny1 = max(0, int(np.floor(transformed[:, 1].min())))
+            ny2 = min(height, int(np.ceil(transformed[:, 1].max())))
+            candidate = (ny1, ny2, nx1, nx2)
 
-        scale_x = (nx2 - nx1) / old_w
-        scale_y = (ny2 - ny1) / old_h
+            scale_x = (nx2 - nx1) / old_w
+            scale_y = (ny2 - ny1) / old_h
+            old_cx = (x1 + x2) / 2.0
+            old_cy = (y1 + y2) / 2.0
+            new_cx = (nx1 + nx2) / 2.0
+            new_cy = (ny1 + ny2) / 2.0
 
-        if (
-            _valid_box(candidate, width, height)
-            and 0.70 <= scale_x <= 1.40
-            and 0.70 <= scale_y <= 1.40
-        ):
-            updated = candidate
+            if (
+                _valid_box(candidate, width, height)
+                and 0.88 <= scale_x <= 1.12
+                and 0.88 <= scale_y <= 1.12
+                and abs(new_cx - old_cx) <= max_dx
+                and abs(new_cy - old_cy) <= max_dy
+            ):
+                updated = candidate
 
     if updated is None:
-        displacement = np.median(
-            good_new - good_old,
-            axis=0,
-        )
-
-        dx, dy = (
-            int(round(float(v)))
-            for v in displacement
-        )
-
-        updated = (
-            max(0, min(height, y1 + dy)),
-            max(0, min(height, y2 + dy)),
-            max(0, min(width, x1 + dx)),
-            max(0, min(width, x2 + dx)),
-        )
-
-        if not _valid_box(updated, width, height):
-            updated = box
+        displacement = np.median(good_new - good_old, axis=0)
+        dx = float(np.clip(displacement[0], -max_dx, max_dx))
+        dy = float(np.clip(displacement[1], -max_dy, max_dy))
+        nx1 = max(0, min(width - old_w, int(round(x1 + dx))))
+        ny1 = max(0, min(height - old_h, int(round(y1 + dy))))
+        candidate = (ny1, ny1 + old_h, nx1, nx1 + old_w)
+        updated = candidate if _valid_box(candidate, width, height) else box
 
     return (
         updated,
@@ -444,30 +430,54 @@ def _blend_boxes(
     new_box,
     width,
     height,
-    new_weight=0.70,
+    new_weight=0.35,
 ):
-    old = np.asarray(
-        old_box,
-        dtype=np.float32,
-    )
+    """Smooth detector corrections and cap sudden face-box displacement."""
 
-    new = np.asarray(
-        new_box,
-        dtype=np.float32,
-    )
+    old = np.asarray(old_box, dtype=np.float32)
+    new = np.asarray(new_box, dtype=np.float32)
 
-    blended = np.round(
-        old * (1.0 - new_weight)
-        + new * new_weight
-    ).astype(int)
+    old_y1, old_y2, old_x1, old_x2 = old
+    new_y1, new_y2, new_x1, new_x2 = new
 
-    result = tuple(int(v) for v in blended)
+    old_w = max(1.0, old_x2 - old_x1)
+    old_h = max(1.0, old_y2 - old_y1)
+    new_w = max(1.0, new_x2 - new_x1)
+    new_h = max(1.0, new_y2 - new_y1)
 
-    return (
-        result
-        if _valid_box(result, width, height)
-        else new_box
-    )
+    old_cx = (old_x1 + old_x2) / 2.0
+    old_cy = (old_y1 + old_y2) / 2.0
+    new_cx = (new_x1 + new_x2) / 2.0
+    new_cy = (new_y1 + new_y2) / 2.0
+
+    # Detector reacquisition may move the box, but never in one abrupt jump.
+    new_cx = float(np.clip(new_cx, old_cx - old_w * 0.20, old_cx + old_w * 0.20))
+    new_cy = float(np.clip(new_cy, old_cy - old_h * 0.20, old_cy + old_h * 0.20))
+    new_w = float(np.clip(new_w, old_w * 0.85, old_w * 1.15))
+    new_h = float(np.clip(new_h, old_h * 0.85, old_h * 1.15))
+
+    adjusted = np.asarray([
+        new_cy - new_h / 2.0,
+        new_cy + new_h / 2.0,
+        new_cx - new_w / 2.0,
+        new_cx + new_w / 2.0,
+    ], dtype=np.float32)
+
+    weight = float(np.clip(new_weight, 0.0, 1.0))
+    blended = np.round(old * (1.0 - weight) + adjusted * weight).astype(int)
+    y1, y2, x1, x2 = (int(value) for value in blended)
+
+    # Shift the complete box inside the image without changing its size.
+    box_w = x2 - x1
+    box_h = y2 - y1
+    if box_w <= 0 or box_h <= 0 or box_w > width or box_h > height:
+        return tuple(int(value) for value in old_box)
+
+    x1 = max(0, min(width - box_w, x1))
+    y1 = max(0, min(height - box_h, y1))
+    result = (y1, y1 + box_h, x1, x1 + box_w)
+
+    return result if _valid_box(result, width, height) else tuple(int(v) for v in old_box)
 
 
 def _speaker_from_path(video_path):
@@ -492,33 +502,16 @@ def detect_speaker_boxes(
     pads=(0, 0, 0, 0),
     speaker=None,
 ):
-    """
-    Build frame-aligned face boxes for the active character.
-
-    SFD remains primary on every 10th frame.
-    Universal detection remains the fallback when SFD
-    returns fewer than two faces.
-
-    If both fail, clip-specific template matching reacquires
-    the correct face. KLT tracks between keyframes.
-
-    Rohan source: right/yellow character.
-    Tarun source: left/blue character.
-    """
+    """Build frame-aligned speaker boxes with bounded temporal corrections."""
 
     speaker = speaker or _speaker_from_path(video_path)
 
     if speaker not in SPEAKER_FACE_SEEDS:
-        raise ValueError(
-            f"Unsupported speaker: {speaker}"
-        )
+        raise ValueError(f"Unsupported speaker: {speaker}")
 
     capture = cv2.VideoCapture(str(video_path))
-
     if not capture.isOpened():
-        raise RuntimeError(
-            f"Cannot open video for face detection: {video_path}"
-        )
+        raise RuntimeError(f"Cannot open video for face detection: {video_path}")
 
     universal_detector = None
     previous_gray = None
@@ -527,83 +520,35 @@ def detect_speaker_boxes(
     points = None
     template = None
     result = []
-
     pady1, pady2, padx1, padx2 = pads
 
     try:
         while True:
             ok, frame = capture.read()
-
             if not ok:
                 break
 
             height, width = frame.shape[:2]
-
-            gray = cv2.cvtColor(
-                frame,
-                cv2.COLOR_BGR2GRAY,
-            )
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
             if frame_count == 0:
                 seed = SPEAKER_FACE_SEEDS[speaker]
-
                 sy1, sy2, sx1, sx2 = seed
-
                 sx = width / 1280.0
                 sy = height / 720.0
-
                 current_box = (
-                    max(
-                        0,
-                        min(
-                            height,
-                            int(round(sy1 * sy)),
-                        ),
-                    ),
-                    max(
-                        0,
-                        min(
-                            height,
-                            int(round(sy2 * sy)),
-                        ),
-                    ),
-                    max(
-                        0,
-                        min(
-                            width,
-                            int(round(sx1 * sx)),
-                        ),
-                    ),
-                    max(
-                        0,
-                        min(
-                            width,
-                            int(round(sx2 * sx)),
-                        ),
-                    ),
+                    max(0, min(height, int(round(sy1 * sy)))),
+                    max(0, min(height, int(round(sy2 * sy)))),
+                    max(0, min(width, int(round(sx1 * sx)))),
+                    max(0, min(width, int(round(sx2 * sx)))),
                 )
 
-                if not _valid_box(
-                    current_box,
-                    width,
-                    height,
-                ):
-                    raise RuntimeError(
-                        f"Invalid initial face seed for "
-                        f"{speaker}: {current_box}"
-                    )
+                if not _valid_box(current_box, width, height):
+                    raise RuntimeError(f"Invalid initial face seed for {speaker}: {current_box}")
 
                 y1, y2, x1, x2 = current_box
-
-                template = gray[
-                    y1:y2,
-                    x1:x2,
-                ].copy()
-
-                points = _points_for_box(
-                    gray,
-                    current_box,
-                )
+                template = gray[y1:y2, x1:x2].copy()
+                points = _points_for_box(gray, current_box)
 
             else:
                 tracked_box, tracked_points = _track_box(
@@ -612,47 +557,27 @@ def detect_speaker_boxes(
                     current_box,
                     points,
                 )
-
                 current_box = tracked_box
                 points = tracked_points
-
                 if points is None or len(points) < 6:
-                    points = _points_for_box(
-                        gray,
-                        current_box,
-                    )
+                    points = _points_for_box(gray, current_box)
 
-            keyframe = (
-                frame_count % KEYFRAME_INTERVAL == 0
-            )
-
+            keyframe = frame_count % KEYFRAME_INTERVAL == 0
             if keyframe:
-                detections = _sfd_detect(
-                    sfd_detector,
-                    frame,
-                )
+                detections = _sfd_detect(sfd_detector, frame)
 
                 if len(detections) < 2:
                     if universal_detector is None:
-                        universal_detector = (
-                            universal_detector_factory()
-                        )
-
-                    fallback = universal_detector.detect(
-                        frame
-                    )
-
+                        universal_detector = universal_detector_factory()
+                    fallback = universal_detector.detect(frame)
                     detections.extend(fallback)
-
                     print(
-                        f"[face-detection] frame={frame_count} "
-                        f"SFD insufficient; universal fallback "
-                        f"returned {len(fallback)} candidates",
+                        f"[face-detection] frame={frame_count} SFD insufficient; "
+                        f"universal fallback returned {len(fallback)} candidates",
                         flush=True,
                     )
 
                 detections = _nms(detections)
-
                 detector_box = _choose_sfd_detection(
                     detections,
                     current_box,
@@ -667,43 +592,37 @@ def detect_speaker_boxes(
                         detector_box,
                         width,
                         height,
-                        new_weight=0.70,
+                        new_weight=0.35,
                     )
-
                     print(
-                        f"[face-detection] frame={frame_count} "
-                        f"speaker={speaker} matched SFD/Universal box",
+                        f"[face-detection] frame={frame_count} speaker={speaker} "
+                        "matched SFD/Universal box with bounded correction",
                         flush=True,
                     )
-
                 else:
                     template_box, template_score = _template_match(
                         gray,
                         template,
                         speaker,
                     )
-
                     if template_box is not None:
-                        current_box = template_box
+                        current_box = _blend_boxes(
+                            current_box,
+                            template_box,
+                            width,
+                            height,
+                            new_weight=0.30,
+                        )
 
                         if template_score >= TEMPLATE_UPDATE_MIN:
                             y1, y2, x1, x2 = current_box
-
-                            patch = gray[
-                                y1:y2,
-                                x1:x2,
-                            ]
-
+                            patch = gray[y1:y2, x1:x2]
                             if patch.size:
                                 adapted = cv2.resize(
                                     patch,
-                                    (
-                                        template.shape[1],
-                                        template.shape[0],
-                                    ),
+                                    (template.shape[1], template.shape[0]),
                                     interpolation=cv2.INTER_AREA,
                                 )
-
                                 template = cv2.addWeighted(
                                     template,
                                     0.85,
@@ -713,39 +632,29 @@ def detect_speaker_boxes(
                                 )
 
                         print(
-                            f"[face-template] frame={frame_count} "
-                            f"speaker={speaker} "
-                            f"score={template_score:.3f}",
+                            f"[face-template] frame={frame_count} speaker={speaker} "
+                            f"score={template_score:.3f}; bounded reacquisition",
                             flush=True,
                         )
-
                     else:
                         print(
-                            f"[face-template] frame={frame_count} "
-                            f"speaker={speaker} no confident match "
-                            f"(score={template_score:.3f}); "
-                            f"retaining tracked box",
+                            f"[face-template] frame={frame_count} speaker={speaker} "
+                            f"no confident match (score={template_score:.3f}); "
+                            "retaining tracked box",
                             flush=True,
                         )
 
-                points = _points_for_box(
-                    gray,
-                    current_box,
-                )
+                points = _points_for_box(gray, current_box)
 
             y1, y2, x1, x2 = current_box
-
             padded = (
                 max(0, y1 - int(pady1)),
                 min(height, y2 + int(pady2)),
                 max(0, x1 - int(padx1)),
                 min(width, x2 + int(padx2)),
             )
-
             result.append(
-                padded
-                if _valid_box(padded, width, height)
-                else None
+                padded if _valid_box(padded, width, height) else None
             )
 
             previous_gray = gray
@@ -755,9 +664,7 @@ def detect_speaker_boxes(
         capture.release()
 
     if frame_count == 0:
-        raise RuntimeError(
-            f"No frames found in {video_path}"
-        )
+        raise RuntimeError(f"No frames found in {video_path}")
 
     if len(result) != frame_count:
         raise RuntimeError(
@@ -765,16 +672,10 @@ def detect_speaker_boxes(
             f"{len(result)} boxes for {frame_count} frames."
         )
 
-    missing = sum(
-        box is None
-        for box in result
-    )
-
+    missing = sum(box is None for box in result)
     print(
-        f"[speaker-selection] speaker={speaker} "
-        f"frames={frame_count} missing={missing} "
-        f"keyframe_interval={KEYFRAME_INTERVAL}",
+        f"[speaker-selection] speaker={speaker} frames={frame_count} "
+        f"missing={missing} keyframe_interval={KEYFRAME_INTERVAL}",
         flush=True,
     )
-
     return result
