@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import subprocess
@@ -10,22 +11,32 @@ import numpy as np
 import torch
 
 
-RUNNER_VERSION = "wav2lip-fixed-seat-stream-v1"
+RUNNER_VERSION = "wav2lip-fixed-seat-stream-v2"
 
 FPS = 25
 MEL_STEP_SIZE = 16
 IMG_SIZE = 96
 BATCH_SIZE = 8
+
 OUTPUT_WIDTH = 1280
 OUTPUT_HEIGHT = 720
 
-# Face centers are normalized to the uploaded clip dimensions.
-# Both clips show the same seating arrangement:
-# Tarun: LEFT (blue hoodie)
-# Rohan: RIGHT (yellow hoodie)
+# Current uploaded character clips:
+# Tarun = LEFT (blue hoodie)
+# Rohan = RIGHT (yellow hoodie)
+#
+# Coordinates are normalized to the source frame dimensions.
 FACE_PROFILES = {
-    "tarun": {"center_x": 0.285, "center_y": 0.385, "side_h": 0.48},
-    "rohan": {"center_x": 0.685, "center_y": 0.385, "side_h": 0.48},
+    "tarun": {
+        "center_x": 0.285,
+        "center_y": 0.385,
+        "side_h": 0.48,
+    },
+    "rohan": {
+        "center_x": 0.685,
+        "center_y": 0.385,
+        "side_h": 0.48,
+    },
 }
 
 
@@ -36,9 +47,9 @@ class Wav2LipRunner:
         checkpoint: Path,
         temp_dir: Path,
     ):
-        self.repo = Path(wav2lip_repo)
-        self.checkpoint = Path(checkpoint)
-        self.temp_dir = Path(temp_dir)
+        self.repo = Path(wav2lip_repo).resolve()
+        self.checkpoint = Path(checkpoint).resolve()
+        self.temp_dir = Path(temp_dir).resolve()
 
         if not self.repo.is_dir():
             raise FileNotFoundError(
@@ -50,24 +61,33 @@ class Wav2LipRunner:
                 f"Wav2Lip checkpoint missing: {self.checkpoint}"
             )
 
-        sys.path.insert(0, str(self.repo))
+        if str(self.repo) not in sys.path:
+            sys.path.insert(0, str(self.repo))
 
         from models import Wav2Lip
 
         torch.set_num_threads(2)
         self.device = torch.device("cpu")
 
-        print("[wav2lip] Loading model on CPU...", flush=True)
+        print(
+            "[wav2lip] Loading model on CPU...",
+            flush=True,
+        )
 
         checkpoint_data = torch.load(
             str(self.checkpoint),
             map_location=self.device,
         )
 
-        state = checkpoint_data.get(
-            "state_dict",
-            checkpoint_data,
-        )
+        if isinstance(checkpoint_data, dict):
+            state = checkpoint_data.get(
+                "state_dict",
+                checkpoint_data,
+            )
+        else:
+            raise RuntimeError(
+                "Unsupported Wav2Lip checkpoint format."
+            )
 
         cleaned_state = {
             key.replace("module.", ""): value
@@ -79,12 +99,20 @@ class Wav2LipRunner:
         self.model.to(self.device)
         self.model.eval()
 
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self.temp_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
-        print("[wav2lip] Model loaded.", flush=True)
+        print(
+            "[wav2lip] Model loaded successfully.",
+            flush=True,
+        )
 
     @staticmethod
-    def _make_mel_chunks(audio_path: Path) -> list[np.ndarray]:
+    def _make_mel_chunks(
+        audio_path: Path,
+    ) -> list[np.ndarray]:
         from audio import melspectrogram
 
         wav, _ = librosa.load(
@@ -94,29 +122,63 @@ class Wav2LipRunner:
         )
 
         if wav.size == 0:
-            raise RuntimeError(f"Empty audio file: {audio_path}")
+            raise RuntimeError(
+                f"Empty audio file: {audio_path}"
+            )
 
         mel = melspectrogram(wav)
 
+        if mel.ndim != 2 or mel.shape[0] != 80:
+            raise RuntimeError(
+                f"Unexpected Wav2Lip mel shape: {mel.shape}"
+            )
+
         if not np.isfinite(mel).all():
-            raise RuntimeError("Wav2Lip mel contains invalid values.")
+            raise RuntimeError(
+                "Wav2Lip mel contains invalid values."
+            )
 
         chunks = []
         mel_index_multiplier = 80.0 / FPS
         index = 0
 
         while True:
-            start = int(index * mel_index_multiplier)
+            start = int(
+                index * mel_index_multiplier
+            )
             end = start + MEL_STEP_SIZE
 
             if end > mel.shape[1]:
-                start = max(0, mel.shape[1] - MEL_STEP_SIZE)
-                chunk = mel[:, start:start + MEL_STEP_SIZE]
+                start = max(
+                    0,
+                    mel.shape[1] - MEL_STEP_SIZE,
+                )
+
+                chunk = mel[
+                    :,
+                    start:start + MEL_STEP_SIZE,
+                ]
+
+                if chunk.shape[1] < MEL_STEP_SIZE:
+                    padded = np.zeros(
+                        (80, MEL_STEP_SIZE),
+                        dtype=np.float32,
+                    )
+                    padded[:, :chunk.shape[1]] = chunk
+                    chunk = padded
+
                 chunks.append(chunk)
                 break
 
-            chunks.append(mel[:, start:end])
+            chunks.append(
+                mel[:, start:end]
+            )
             index += 1
+
+        if not chunks:
+            raise RuntimeError(
+                "No mel chunks generated for audio."
+            )
 
         return chunks
 
@@ -128,16 +190,46 @@ class Wav2LipRunner:
         height, width = frame.shape[:2]
         profile = FACE_PROFILES[speaker]
 
-        side = int(height * profile["side_h"])
-        side = min(side, width, height)
+        side = int(
+            height * profile["side_h"]
+        )
 
-        center_x = int(width * profile["center_x"])
-        center_y = int(height * profile["center_y"])
+        side = min(
+            side,
+            width,
+            height,
+        )
 
-        x1 = max(0, min(width - side, center_x - side // 2))
-        y1 = max(0, min(height - side, center_y - side // 2))
+        center_x = int(
+            width * profile["center_x"]
+        )
 
-        return x1, y1, x1 + side, y1 + side
+        center_y = int(
+            height * profile["center_y"]
+        )
+
+        x1 = max(
+            0,
+            min(
+                width - side,
+                center_x - side // 2,
+            ),
+        )
+
+        y1 = max(
+            0,
+            min(
+                height - side,
+                center_y - side // 2,
+            ),
+        )
+
+        return (
+            x1,
+            y1,
+            x1 + side,
+            y1 + side,
+        )
 
     @staticmethod
     def _prepare_face(
@@ -148,7 +240,9 @@ class Wav2LipRunner:
         crop = frame[y1:y2, x1:x2]
 
         if crop.size == 0:
-            raise RuntimeError("Wav2Lip received an empty face crop.")
+            raise RuntimeError(
+                "Wav2Lip received an empty face crop."
+            )
 
         return cv2.resize(
             crop,
@@ -163,6 +257,7 @@ class Wav2LipRunner:
         box: tuple[int, int, int, int],
     ) -> np.ndarray:
         x1, y1, x2, y2 = box
+
         width = x2 - x1
         height = y2 - y1
 
@@ -172,10 +267,16 @@ class Wav2LipRunner:
             interpolation=cv2.INTER_CUBIC,
         )
 
-        # Feathered mask avoids a hard rectangular seam around the face.
-        mask = np.zeros((height, width), dtype=np.float32)
+        mask = np.zeros(
+            (height, width),
+            dtype=np.float32,
+        )
 
-        center = (width // 2, height // 2)
+        center = (
+            width // 2,
+            height // 2,
+        )
+
         axes = (
             max(1, int(width * 0.47)),
             max(1, int(height * 0.48)),
@@ -192,15 +293,28 @@ class Wav2LipRunner:
             -1,
         )
 
-        blur_size = max(9, (min(width, height) // 12) | 1)
+        blur_size = max(
+            9,
+            (min(width, height) // 12) | 1,
+        )
+
         mask = cv2.GaussianBlur(
             mask,
             (blur_size, blur_size),
             0,
         )
-        mask = np.clip(mask, 0.0, 1.0)[..., None]
 
-        original = frame[y1:y2, x1:x2].astype(np.float32)
+        mask = np.clip(
+            mask,
+            0.0,
+            1.0,
+        )[..., None]
+
+        original = frame[
+            y1:y2,
+            x1:x2,
+        ].astype(np.float32)
+
         generated = generated.astype(np.float32)
 
         blended = (
@@ -217,7 +331,9 @@ class Wav2LipRunner:
         return frame
 
     @staticmethod
-    def _resize_output(frame: np.ndarray) -> np.ndarray:
+    def _resize_output(
+        frame: np.ndarray,
+    ) -> np.ndarray:
         return cv2.resize(
             frame,
             (OUTPUT_WIDTH, OUTPUT_HEIGHT),
@@ -229,11 +345,24 @@ class Wav2LipRunner:
         face_batch: list[np.ndarray],
         mel_batch: list[np.ndarray],
     ) -> np.ndarray:
-        faces = np.asarray(face_batch, dtype=np.uint8)
-        mels = np.asarray(mel_batch, dtype=np.float32)
+        faces = np.asarray(
+            face_batch,
+            dtype=np.uint8,
+        )
+
+        mels = np.asarray(
+            mel_batch,
+            dtype=np.float32,
+        )
 
         masked = faces.copy()
-        masked[:, IMG_SIZE // 2:, :, :] = 0
+
+        masked[
+            :,
+            IMG_SIZE // 2:,
+            :,
+            :,
+        ] = 0
 
         image_input = np.concatenate(
             [masked, faces],
@@ -248,7 +377,12 @@ class Wav2LipRunner:
         )
 
         image_tensor = torch.from_numpy(
-            image_input.transpose(0, 3, 1, 2)
+            image_input.transpose(
+                0,
+                3,
+                1,
+                2,
+            )
         ).float().to(self.device)
 
         mel_tensor = torch.from_numpy(
@@ -269,7 +403,11 @@ class Wav2LipRunner:
             * 255.0
         )
 
-        return np.clip(result, 0, 255).astype(np.uint8)
+        return np.clip(
+            result,
+            0,
+            255,
+        ).astype(np.uint8)
 
     def render(
         self,
@@ -283,7 +421,9 @@ class Wav2LipRunner:
         cache_key: str = "",
     ) -> None:
         if speaker not in FACE_PROFILES:
-            raise ValueError(f"Unknown Wav2Lip speaker: {speaker}")
+            raise ValueError(
+                f"Unknown Wav2Lip speaker: {speaker}"
+            )
 
         source_video = Path(source_video)
         audio_path = Path(audio_path)
@@ -295,16 +435,24 @@ class Wav2LipRunner:
         if not audio_path.is_file():
             raise FileNotFoundError(audio_path)
 
-        mel_chunks = self._make_mel_chunks(audio_path)
+        mel_chunks = self._make_mel_chunks(
+            audio_path
+        )
 
-        capture = cv2.VideoCapture(str(source_video))
+        capture = cv2.VideoCapture(
+            str(source_video)
+        )
 
         if not capture.isOpened():
             raise RuntimeError(
                 f"Cannot open source video: {source_video}"
             )
 
-        source_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+        source_fps = (
+            capture.get(cv2.CAP_PROP_FPS)
+            or 30.0
+        )
+
         source_count = int(
             capture.get(cv2.CAP_PROP_FRAME_COUNT)
         )
@@ -312,10 +460,14 @@ class Wav2LipRunner:
         if source_count < 2:
             capture.release()
             raise RuntimeError(
-                f"Source video has insufficient frames: {source_video}"
+                f"Source video has insufficient frames: "
+                f"{source_video}"
             )
 
-        source_duration = source_count / source_fps
+        source_duration = (
+            source_count / source_fps
+        )
+
         offset_seconds = (
             max(0, int(source_offset_frames)) / FPS
         ) % source_duration
@@ -329,8 +481,19 @@ class Wav2LipRunner:
             first_source_index,
         )
 
-        current_source_index = first_source_index
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        # The next read() returns first_source_index.
+        current_source_index = (
+            first_source_index - 1
+        )
+
+        # Retain only the most recently decoded frame.
+        # This avoids loading the full source video into RAM.
+        last_frame = None
+
+        output_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
         silent_path = output_path.with_name(
             output_path.stem + ".silent.mp4"
@@ -343,19 +506,24 @@ class Wav2LipRunner:
             str(silent_path),
             cv2.VideoWriter_fourcc(*"mp4v"),
             FPS,
-            (OUTPUT_WIDTH, OUTPUT_HEIGHT),
+            (
+                OUTPUT_WIDTH,
+                OUTPUT_HEIGHT,
+            ),
         )
 
         if not writer.isOpened():
             capture.release()
-            raise RuntimeError("Could not create Wav2Lip video writer.")
+            raise RuntimeError(
+                "Could not create Wav2Lip video writer."
+            )
 
         batch_faces = []
         batch_mels = []
         batch_frames = []
         batch_boxes = []
 
-        def flush_batch():
+        def flush_batch() -> None:
             if not batch_faces:
                 return
 
@@ -364,7 +532,11 @@ class Wav2LipRunner:
                 batch_mels,
             )
 
-            for original_frame, prediction, face_box in zip(
+            for (
+                original_frame,
+                prediction,
+                face_box,
+            ) in zip(
                 batch_frames,
                 predictions,
                 batch_boxes,
@@ -385,53 +557,103 @@ class Wav2LipRunner:
             batch_boxes.clear()
 
         try:
-            for frame_index, mel_chunk in enumerate(mel_chunks):
+            for frame_index, mel_chunk in enumerate(
+                mel_chunks
+            ):
                 target_source_index = (
                     first_source_index
-                    + int(round(frame_index * source_fps / FPS))
+                    + int(
+                        round(
+                            frame_index
+                            * source_fps
+                            / FPS
+                        )
+                    )
                 ) % source_count
 
-                if target_source_index < current_source_index:
+                # Loop the source clip without a frame jump
+                # in the decoder's internal index tracking.
+                if (
+                    target_source_index
+                    < current_source_index
+                ):
                     capture.set(
                         cv2.CAP_PROP_POS_FRAMES,
                         target_source_index,
                     )
-                    current_source_index = target_source_index
 
-                while current_source_index < target_source_index:
-                    ok = capture.grab()
-
-                    if not ok:
-                        capture.set(
-                            cv2.CAP_PROP_POS_FRAMES,
-                            0,
-                        )
-                        current_source_index = 0
-                        continue
-
-                    current_source_index += 1
-
-                ok, frame = capture.retrieve()
-
-                if not ok:
-                    capture.set(
-                        cv2.CAP_PROP_POS_FRAMES,
-                        target_source_index,
+                    current_source_index = (
+                        target_source_index - 1
                     )
-                    current_source_index = target_source_index
-                    ok, frame = capture.read()
 
-                if not ok or frame is None:
+                    last_frame = None
+
+                # Reuse the previous decoded frame if the
+                # source FPS mapping selects the same frame.
+                if (
+                    target_source_index
+                    == current_source_index
+                    and last_frame is not None
+                ):
+                    frame = last_frame.copy()
+
+                else:
+                    frame = None
+
+                    while (
+                        current_source_index
+                        < target_source_index
+                    ):
+                        ok, decoded = capture.read()
+
+                        if not ok or decoded is None:
+                            # Restart decoding from frame zero.
+                            capture.set(
+                                cv2.CAP_PROP_POS_FRAMES,
+                                0,
+                            )
+
+                            current_source_index = -1
+                            last_frame = None
+                            continue
+
+                        current_source_index += 1
+                        last_frame = decoded
+
+                        if (
+                            current_source_index
+                            == target_source_index
+                        ):
+                            frame = decoded.copy()
+
+                    if frame is None and last_frame is not None:
+                        if (
+                            current_source_index
+                            == target_source_index
+                        ):
+                            frame = last_frame.copy()
+
+                if frame is None:
                     raise RuntimeError(
-                        f"Could not read source frame {target_source_index}"
+                        "Could not decode source frame "
+                        f"{target_source_index} for "
+                        f"{speaker} at output frame "
+                        f"{frame_index}."
                     )
 
-                box = self._crop_box(frame, speaker)
-                face = self._prepare_face(frame, box)
+                box = self._crop_box(
+                    frame,
+                    speaker,
+                )
+
+                face = self._prepare_face(
+                    frame,
+                    box,
+                )
 
                 batch_faces.append(face)
                 batch_mels.append(mel_chunk)
-                batch_frames.append(frame.copy())
+                batch_frames.append(frame)
                 batch_boxes.append(box)
 
                 if len(batch_faces) >= BATCH_SIZE:
@@ -443,26 +665,43 @@ class Wav2LipRunner:
             capture.release()
             writer.release()
 
-        if not silent_path.is_file() or silent_path.stat().st_size < 1024:
-            raise RuntimeError("Wav2Lip generated an empty video.")
+        if (
+            not silent_path.is_file()
+            or silent_path.stat().st_size < 1024
+        ):
+            raise RuntimeError(
+                "Wav2Lip generated an empty video."
+            )
 
         command = [
             "ffmpeg",
             "-y",
             "-hide_banner",
-            "-loglevel", "error",
-            "-i", str(silent_path),
-            "-i", str(audio_path),
-            "-map", "0:v:0",
-            "-map", "1:a:0",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
+            "-loglevel",
+            "error",
+            "-i",
+            str(silent_path),
+            "-i",
+            str(audio_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
             "-shortest",
-            "-movflags", "+faststart",
+            "-movflags",
+            "+faststart",
             str(output_path),
         ]
 
@@ -480,11 +719,18 @@ class Wav2LipRunner:
                 + result.stderr[-4000:]
             )
 
-        if not output_path.is_file() or output_path.stat().st_size < 1024:
-            raise RuntimeError("Wav2Lip output validation failed.")
+        if (
+            not output_path.is_file()
+            or output_path.stat().st_size < 1024
+        ):
+            raise RuntimeError(
+                "Wav2Lip output validation failed."
+            )
 
         print(
-            f"[wav2lip] Complete: {speaker} | "
-            f"{len(mel_chunks)} frames | {cache_key[:12]}",
+            f"[wav2lip] Complete: "
+            f"{speaker} | "
+            f"{len(mel_chunks)} frames | "
+            f"{cache_key[:12]}",
             flush=True,
         )
