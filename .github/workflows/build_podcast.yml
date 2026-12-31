@@ -45,7 +45,8 @@ jobs:
           sudo apt-get install -y \
             ffmpeg \
             espeak-ng \
-            libsndfile1
+            libsndfile1 \
+            unzip
 
       - name: Install PyTorch CPU stack
         run: |
@@ -63,140 +64,101 @@ jobs:
             --extra-index-url https://download.pytorch.org/whl/cpu \
             -r requirements.txt
 
-      - name: Verify PyTorch, torchvision and Transformers compatibility
+      - name: Keep OpenCV headless on the GitHub runner
+        run: |
+          # MediaPipe declares the GUI OpenCV wheel as a dependency.
+          # The pipeline is headless, so retain only the headless wheel.
+          python -m pip uninstall -y opencv-contrib-python opencv-python || true
+          python -m pip install --force-reinstall --no-deps opencv-python-headless==4.10.0.84
+
+      - name: Verify Python media and model dependencies
         run: |
           python - <<'PY'
+          import cv2
+          import mediapipe as mp
+          import numpy as np
+          import soundfile
           import torch
           import torchvision
           import transformers
-
           from transformers import AlbertModel
 
           print(f"PyTorch: {torch.__version__}")
           print(f"Torchvision: {torchvision.__version__}")
           print(f"Transformers: {transformers.__version__}")
+          print(f"OpenCV: {cv2.__version__}")
+          print(f"MediaPipe: {mp.__version__}")
+          print(f"NumPy: {np.__version__}")
 
           assert torch.__version__.startswith("2.5.1")
           assert torchvision.__version__.startswith("0.20.1")
           assert transformers.__version__ == "4.56.2"
+          assert cv2.__version__ == "4.10.0"
+          assert np.__version__ == "1.26.4"
+          assert hasattr(mp, "solutions")
 
-          # Confirm that the compiled torchvision NMS operator exists.
-          boxes = torch.tensor(
-              [
-                  [0.0, 0.0, 10.0, 10.0],
-                  [1.0, 1.0, 11.0, 11.0],
-              ],
-              dtype=torch.float32,
-          )
+          boxes = torch.tensor([
+              [0., 0., 10., 10.],
+              [1., 1., 11., 11.],
+          ])
 
-          scores = torch.tensor(
-              [0.9, 0.8],
-              dtype=torch.float32,
-          )
+          scores = torch.tensor([0.9, 0.8])
 
-          kept = torchvision.ops.nms(
-              boxes,
-              scores,
-              0.5,
-          )
+          assert len(
+              torchvision.ops.nms(boxes, scores, 0.5)
+          ) >= 1
 
-          assert len(kept) >= 1
+          assert mp.solutions.face_mesh.FaceMesh
+          assert mp.solutions.hands.Hands
 
-          print("AlbertModel import passed.")
-          print("torchvision NMS operator passed.")
-          print("PyTorch compatibility check passed.")
+          print("PyTorch, Transformers, OpenCV and MediaPipe checks passed.")
           PY
 
-      - name: Verify OpenCV dependency
+      - name: Download Rhubarb Lip Sync
         run: |
-          python - <<'PY'
-          import cv2
+          mkdir -p bin/rhubarb-extract
 
-          print(f"OpenCV: {cv2.__version__}")
-          print("OpenCV dependency check passed.")
-          PY
+          wget -q -L \
+            "https://github.com/DanielSWolf/rhubarb-lip-sync/releases/download/v1.14.0/Rhubarb-Lip-Sync-1.14.0-Linux.zip" \
+            -O /tmp/rhubarb-linux.zip
 
-      - name: Download Wav2Lip source
-        run: |
-          git clone --depth 1 \
-            https://github.com/Rudrabha/Wav2Lip.git Wav2Lip
+          unzip -q /tmp/rhubarb-linux.zip -d bin/rhubarb-extract
 
-      - name: Patch Wav2Lip for current Librosa API
-        run: |
-          python - <<'PY'
-          from pathlib import Path
+          RHUBARB_PATH=$(find bin/rhubarb-extract -type f -name rhubarb -print -quit)
 
-          path = Path("Wav2Lip/audio.py")
-          source = path.read_text(encoding="utf-8")
+          test -n "$RHUBARB_PATH"
 
-          old = "return librosa.filters.mel(hp.sample_rate, hp.n_fft, n_mels=hp.num_mels,"
-          new = "return librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft, n_mels=hp.num_mels,"
+          cp "$RHUBARB_PATH" bin/rhubarb
+          chmod +x bin/rhubarb
 
-          if new in source:
-              print("Compatibility patch already present.")
-          elif old in source:
-              path.write_text(
-                  source.replace(old, new, 1),
-                  encoding="utf-8",
-              )
-              print("Wav2Lip Librosa API patched.")
-          else:
-              raise SystemExit(
-                  "Expected Wav2Lip mel-filter code not found."
-              )
-          PY
+          bin/rhubarb --version
 
-      - name: Install Wav2Lip runtime dependencies
-        run: |
-          # Do not install upstream Wav2Lip requirements.txt:
-          # it pins obsolete Torch, torchvision and NumPy versions.
-          python -m pip install \
-            "scipy>=1.10" \
-            "tqdm>=4.45"
+          rm -rf bin/rhubarb-extract /tmp/rhubarb-linux.zip
 
-      - name: Verify Wav2Lip audio compatibility
-        run: |
-          python - <<'PY'
-          import librosa
-          import numpy as np
-          import sys
-
-          sys.path.insert(0, "Wav2Lip")
-          import audio
-
-          mel = audio.melspectrogram(
-              np.zeros(16000, dtype=np.float32)
-          )
-
-          assert mel.ndim == 2 and mel.shape[0] == 80, mel.shape
-
-          print(
-              f"Librosa {librosa.__version__}: "
-              f"mel test passed: {mel.shape}"
-          )
-          PY
-
-      - name: Download Wav2Lip checkpoint
-        run: |
-          mkdir -p Wav2Lip/checkpoints
-          wget -L \
-            "https://github.com/justinjohn0306/Wav2Lip/releases/download/models/wav2lip_gan.pth" \
-            -O Wav2Lip/checkpoints/wav2lip_gan.pth
-          test -s Wav2Lip/checkpoints/wav2lip_gan.pth
-
-      - name: Download face detector
-        run: |
-          mkdir -p Wav2Lip/face_detection/detection/sfd
-          wget -L \
-            "https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth" \
-            -O Wav2Lip/face_detection/detection/sfd/s3fd.pth
-          test -s Wav2Lip/face_detection/detection/sfd/s3fd.pth
-
-      - name: Validate input files
+      - name: Validate podcast input files
         run: |
           test -s input/rohan_clip.mp4
           test -s input/tarun_clip.mp4
           test -s input/rohan_tarun_speech.txt
+
+          for shape in a b c d e f g h x; do
+            if [ -s "input/${shape}_png.png" ] || \
+               [ -s "input/${shape}_png" ] || \
+               [ -s "input/${shape}.png" ] || \
+               [ -s "input/${shape}" ]; then
+              echo "Found mouth shape ${shape}"
+            else
+              echo "Missing input/${shape}_png.png (or accepted extensionless variant)"
+              exit 1
+            fi
+          done
+
+      - name: Compile and validate pipeline source
+        run: |
+          python -m py_compile \
+            src/main.py \
+            src/vector_lipsync.py \
+            src/visual_effects.py
 
       - name: Run podcast pipeline
         env:
