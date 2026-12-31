@@ -1,133 +1,190 @@
 from __future__ import annotations
 
-import sys
 import subprocess
+import sys
 from pathlib import Path
 
 import cv2
+import librosa
 import numpy as np
 import torch
 
-RUNNER_VERSION = "wav2lip-fixed-seat-smooth-v1"
+
+RUNNER_VERSION = "wav2lip-fixed-seat-stream-v1"
 
 FPS = 25
 MEL_STEP_SIZE = 16
-BATCH_SIZE = 32
-IMAGE_SIZE = 96
+IMG_SIZE = 96
+BATCH_SIZE = 8
+OUTPUT_WIDTH = 1280
+OUTPUT_HEIGHT = 720
 
-# Face crop profiles for the supplied illustrated clips.
-# Coordinates are scaled automatically to the actual source resolution.
+# Face centers are normalized to the uploaded clip dimensions.
+# Both clips show the same seating arrangement:
+# Tarun: LEFT (blue hoodie)
+# Rohan: RIGHT (yellow hoodie)
 FACE_PROFILES = {
-    "rohan": {
-        "side": "right",
-        "reference_size": (1920, 1080),
-        "box": (970, 205, 1480, 715),
-    },
-    "tarun": {
-        "side": "left",
-        "reference_size": (1280, 720),
-        "box": (270, 130, 650, 510),
-    },
+    "tarun": {"center_x": 0.285, "center_y": 0.385, "side_h": 0.48},
+    "rohan": {"center_x": 0.685, "center_y": 0.385, "side_h": 0.48},
 }
 
 
 class Wav2LipRunner:
     def __init__(
         self,
-        repo_dir: Path,
+        wav2lip_repo: Path,
         checkpoint: Path,
         temp_dir: Path,
     ):
-        self.repo_dir = Path(repo_dir)
+        self.repo = Path(wav2lip_repo)
         self.checkpoint = Path(checkpoint)
         self.temp_dir = Path(temp_dir)
 
-        if not self.checkpoint.is_file():
-            raise FileNotFoundError(self.checkpoint)
-
-        if not (self.repo_dir / "audio.py").is_file():
+        if not self.repo.is_dir():
             raise FileNotFoundError(
-                f"Wav2Lip source missing: {self.repo_dir}"
+                f"Wav2Lip source directory missing: {self.repo}"
             )
 
-        sys.path.insert(0, str(self.repo_dir))
+        if not self.checkpoint.is_file():
+            raise FileNotFoundError(
+                f"Wav2Lip checkpoint missing: {self.checkpoint}"
+            )
 
-        import audio
+        sys.path.insert(0, str(self.repo))
+
         from models import Wav2Lip
 
-        self.audio = audio
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.set_num_threads(2)
+        self.device = torch.device("cpu")
+
+        print("[wav2lip] Loading model on CPU...", flush=True)
 
         checkpoint_data = torch.load(
             str(self.checkpoint),
             map_location=self.device,
         )
 
-        state = checkpoint_data["state_dict"]
-        state = {
+        state = checkpoint_data.get(
+            "state_dict",
+            checkpoint_data,
+        )
+
+        cleaned_state = {
             key.replace("module.", ""): value
             for key, value in state.items()
         }
 
         self.model = Wav2Lip()
-        self.model.load_state_dict(state)
-        self.model = self.model.to(self.device).eval()
+        self.model.load_state_dict(cleaned_state)
+        self.model.to(self.device)
+        self.model.eval()
 
-        print(
-            f"[wav2lip] Model loaded once on {self.device}",
-            flush=True,
-        )
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+
+        print("[wav2lip] Model loaded.", flush=True)
 
     @staticmethod
-    def _scaled_box(speaker: str, width: int, height: int):
+    def _make_mel_chunks(audio_path: Path) -> list[np.ndarray]:
+        from audio import melspectrogram
+
+        wav, _ = librosa.load(
+            str(audio_path),
+            sr=16000,
+            mono=True,
+        )
+
+        if wav.size == 0:
+            raise RuntimeError(f"Empty audio file: {audio_path}")
+
+        mel = melspectrogram(wav)
+
+        if not np.isfinite(mel).all():
+            raise RuntimeError("Wav2Lip mel contains invalid values.")
+
+        chunks = []
+        mel_index_multiplier = 80.0 / FPS
+        index = 0
+
+        while True:
+            start = int(index * mel_index_multiplier)
+            end = start + MEL_STEP_SIZE
+
+            if end > mel.shape[1]:
+                start = max(0, mel.shape[1] - MEL_STEP_SIZE)
+                chunk = mel[:, start:start + MEL_STEP_SIZE]
+                chunks.append(chunk)
+                break
+
+            chunks.append(mel[:, start:end])
+            index += 1
+
+        return chunks
+
+    @staticmethod
+    def _crop_box(
+        frame: np.ndarray,
+        speaker: str,
+    ) -> tuple[int, int, int, int]:
+        height, width = frame.shape[:2]
         profile = FACE_PROFILES[speaker]
 
-        ref_w, ref_h = profile["reference_size"]
-        x1, y1, x2, y2 = profile["box"]
+        side = int(height * profile["side_h"])
+        side = min(side, width, height)
 
-        sx = width / ref_w
-        sy = height / ref_h
+        center_x = int(width * profile["center_x"])
+        center_y = int(height * profile["center_y"])
 
-        x1 = int(x1 * sx)
-        x2 = int(x2 * sx)
-        y1 = int(y1 * sy)
-        y2 = int(y2 * sy)
+        x1 = max(0, min(width - side, center_x - side // 2))
+        y1 = max(0, min(height - side, center_y - side // 2))
 
-        side = min(x2 - x1, y2 - y1)
-
-        cx = (x1 + x2) // 2
-        cy = (y1 + y2) // 2
-
-        x1 = max(0, cx - side // 2)
-        y1 = max(0, cy - side // 2)
-
-        x2 = min(width, x1 + side)
-        y2 = min(height, y1 + side)
-
-        x1 = max(0, x2 - side)
-        y1 = max(0, y2 - side)
-
-        return x1, y1, x2, y2
+        return x1, y1, x1 + side, y1 + side
 
     @staticmethod
-    def _smooth_box(box, previous, alpha=0.78):
-        if previous is None:
-            return box
+    def _prepare_face(
+        frame: np.ndarray,
+        box: tuple[int, int, int, int],
+    ) -> np.ndarray:
+        x1, y1, x2, y2 = box
+        crop = frame[y1:y2, x1:x2]
 
-        return tuple(
-            int(alpha * old + (1.0 - alpha) * new)
-            for old, new in zip(previous, box)
+        if crop.size == 0:
+            raise RuntimeError("Wav2Lip received an empty face crop.")
+
+        return cv2.resize(
+            crop,
+            (IMG_SIZE, IMG_SIZE),
+            interpolation=cv2.INTER_AREA,
         )
 
     @staticmethod
-    def _make_mask(size: int):
-        mask = np.zeros((size, size), dtype=np.float32)
+    def _blend_face(
+        frame: np.ndarray,
+        prediction: np.ndarray,
+        box: tuple[int, int, int, int],
+    ) -> np.ndarray:
+        x1, y1, x2, y2 = box
+        width = x2 - x1
+        height = y2 - y1
 
-        # Restrict blending to the lower face.
+        generated = cv2.resize(
+            prediction,
+            (width, height),
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+        # Feathered mask avoids a hard rectangular seam around the face.
+        mask = np.zeros((height, width), dtype=np.float32)
+
+        center = (width // 2, height // 2)
+        axes = (
+            max(1, int(width * 0.47)),
+            max(1, int(height * 0.48)),
+        )
+
         cv2.ellipse(
             mask,
-            (size // 2, int(size * 0.69)),
-            (int(size * 0.43), int(size * 0.28)),
+            center,
+            axes,
             0,
             0,
             360,
@@ -135,44 +192,48 @@ class Wav2LipRunner:
             -1,
         )
 
-        mask = cv2.GaussianBlur(mask, (21, 21), 0)
-        mask[: int(size * 0.48), :] = 0
+        blur_size = max(9, (min(width, height) // 12) | 1)
+        mask = cv2.GaussianBlur(
+            mask,
+            (blur_size, blur_size),
+            0,
+        )
+        mask = np.clip(mask, 0.0, 1.0)[..., None]
 
-        return np.clip(mask, 0.0, 1.0)[..., None]
+        original = frame[y1:y2, x1:x2].astype(np.float32)
+        generated = generated.astype(np.float32)
 
-    def _make_mel_chunks(self, audio_path: Path, frame_count: int):
-        wav = self.audio.load_wav(str(audio_path), 16000)
-        mel = self.audio.melspectrogram(wav)
+        blended = (
+            generated * mask
+            + original * (1.0 - mask)
+        )
 
-        if not np.isfinite(mel).all():
-            raise ValueError("Wav2Lip mel contains NaN or infinity.")
+        frame[y1:y2, x1:x2] = np.clip(
+            blended,
+            0,
+            255,
+        ).astype(np.uint8)
 
-        chunks = []
-        multiplier = 80.0 / FPS
+        return frame
 
-        for index in range(frame_count):
-            start = int(index * multiplier)
-            end = start + MEL_STEP_SIZE
+    @staticmethod
+    def _resize_output(frame: np.ndarray) -> np.ndarray:
+        return cv2.resize(
+            frame,
+            (OUTPUT_WIDTH, OUTPUT_HEIGHT),
+            interpolation=cv2.INTER_AREA,
+        )
 
-            if end > mel.shape[1]:
-                start = max(0, mel.shape[1] - MEL_STEP_SIZE)
-                end = start + MEL_STEP_SIZE
-
-            chunk = mel[:, start:end]
-
-            if chunk.shape[1] != MEL_STEP_SIZE:
-                break
-
-            chunks.append(chunk)
-
-        return chunks
-
-    def _infer_batch(self, face_crops, mel_chunks):
-        faces = np.asarray(face_crops, dtype=np.uint8)
-        mels = np.asarray(mel_chunks, dtype=np.float32)
+    def _predict_batch(
+        self,
+        face_batch: list[np.ndarray],
+        mel_batch: list[np.ndarray],
+    ) -> np.ndarray:
+        faces = np.asarray(face_batch, dtype=np.uint8)
+        mels = np.asarray(mel_batch, dtype=np.float32)
 
         masked = faces.copy()
-        masked[:, IMAGE_SIZE // 2 :, :, :] = 0
+        masked[:, IMG_SIZE // 2:, :, :] = 0
 
         image_input = np.concatenate(
             [masked, faces],
@@ -181,9 +242,9 @@ class Wav2LipRunner:
 
         mel_input = mels.reshape(
             len(mels),
-            mels.shape[1],
-            mels.shape[2],
             1,
+            80,
+            MEL_STEP_SIZE,
         )
 
         image_tensor = torch.from_numpy(
@@ -191,22 +252,28 @@ class Wav2LipRunner:
         ).float().to(self.device)
 
         mel_tensor = torch.from_numpy(
-            mel_input.transpose(0, 3, 1, 2)
+            mel_input
         ).float().to(self.device)
 
         with torch.inference_mode():
-            prediction = self.model(mel_tensor, image_tensor)
+            prediction = self.model(
+                mel_tensor,
+                image_tensor,
+            )
 
-        return (
+        result = (
             prediction
             .cpu()
             .numpy()
             .transpose(0, 2, 3, 1)
-            .clip(0, 1)
+            * 255.0
         )
+
+        return np.clip(result, 0, 255).astype(np.uint8)
 
     def render(
         self,
+        *,
         speaker: str,
         source_video: Path,
         audio_path: Path,
@@ -214,258 +281,210 @@ class Wav2LipRunner:
         source_offset_frames: int = 0,
         dialog_text: str = "",
         cache_key: str = "",
-    ):
+    ) -> None:
         if speaker not in FACE_PROFILES:
-            raise ValueError(f"Unsupported speaker: {speaker}")
+            raise ValueError(f"Unknown Wav2Lip speaker: {speaker}")
 
         source_video = Path(source_video)
         audio_path = Path(audio_path)
         output_path = Path(output_path)
 
-        cap = cv2.VideoCapture(str(source_video))
+        if not source_video.is_file():
+            raise FileNotFoundError(source_video)
 
-        if not cap.isOpened():
+        if not audio_path.is_file():
+            raise FileNotFoundError(audio_path)
+
+        mel_chunks = self._make_mel_chunks(audio_path)
+
+        capture = cv2.VideoCapture(str(source_video))
+
+        if not capture.isOpened():
             raise RuntimeError(
                 f"Cannot open source video: {source_video}"
             )
 
-        source_fps = cap.get(cv2.CAP_PROP_FPS) or FPS
-        source_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-        if source_count <= 0 or width <= 0 or height <= 0:
-            cap.release()
-            raise RuntimeError("Invalid source video properties.")
-
-        x1, y1, x2, y2 = self._scaled_box(
-            speaker,
-            width,
-            height,
+        source_fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+        source_count = int(
+            capture.get(cv2.CAP_PROP_FRAME_COUNT)
         )
 
-        crop_size = min(x2 - x1, y2 - y1)
-
-        if crop_size < 96:
-            cap.release()
+        if source_count < 2:
+            capture.release()
             raise RuntimeError(
-                f"Face crop too small for {speaker}: {crop_size}"
+                f"Source video has insufficient frames: {source_video}"
             )
 
-        source_frames = []
+        source_duration = source_count / source_fps
+        offset_seconds = (
+            max(0, int(source_offset_frames)) / FPS
+        ) % source_duration
 
-        start_frame = int(source_offset_frames * source_fps / FPS)
-        start_frame %= source_count
+        first_source_index = int(
+            round(offset_seconds * source_fps)
+        ) % source_count
 
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-
-        while len(source_frames) < source_count:
-            ok, frame = cap.read()
-
-            if not ok:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ok, frame = cap.read()
-
-                if not ok:
-                    break
-
-            source_frames.append(frame)
-
-        cap.release()
-
-        if not source_frames:
-            raise RuntimeError("No frames read from source video.")
-
-        audio_duration = len(
-            self.audio.load_wav(str(audio_path), 16000)
-        ) / 16000.0
-
-        target_frames = max(1, int(round(audio_duration * FPS)))
-
-        mel_chunks = self._make_mel_chunks(
-            audio_path,
-            target_frames,
+        capture.set(
+            cv2.CAP_PROP_POS_FRAMES,
+            first_source_index,
         )
 
-        target_frames = min(
-            target_frames,
-            len(mel_chunks),
-        )
+        current_source_index = first_source_index
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if target_frames <= 0:
-            raise RuntimeError("No Wav2Lip mel chunks generated.")
-
-        output_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        temporary_video = output_path.with_name(
+        silent_path = output_path.with_name(
             output_path.stem + ".silent.mp4"
         )
 
+        silent_path.unlink(missing_ok=True)
+        output_path.unlink(missing_ok=True)
+
         writer = cv2.VideoWriter(
-            str(temporary_video),
+            str(silent_path),
             cv2.VideoWriter_fourcc(*"mp4v"),
             FPS,
-            (width, height),
+            (OUTPUT_WIDTH, OUTPUT_HEIGHT),
         )
 
         if not writer.isOpened():
-            raise RuntimeError("Could not create temporary video.")
+            capture.release()
+            raise RuntimeError("Could not create Wav2Lip video writer.")
 
-        mask = self._make_mask(IMAGE_SIZE)
-        previous_box = None
+        batch_faces = []
+        batch_mels = []
+        batch_frames = []
+        batch_boxes = []
 
-        try:
-            for batch_start in range(0, target_frames, BATCH_SIZE):
-                batch_end = min(
-                    batch_start + BATCH_SIZE,
-                    target_frames,
-                )
+        def flush_batch():
+            if not batch_faces:
+                return
 
-                crops = []
-                frames = []
-                boxes = []
-
-                for index in range(batch_start, batch_end):
-                    frame_index = int(
-                        index * source_fps / FPS
-                    ) % len(source_frames)
-
-                    frame = source_frames[frame_index].copy()
-
-                    box = self._smooth_box(
-                        (x1, y1, x2, y2),
-                        previous_box,
-                    )
-                    previous_box = box
-
-                    bx1, by1, bx2, by2 = box
-
-                    face = frame[by1:by2, bx1:bx2]
-
-                    if face.size == 0:
-                        raise RuntimeError(
-                            f"Empty face crop for {speaker}"
-                        )
-
-                    face = cv2.resize(
-                        face,
-                        (IMAGE_SIZE, IMAGE_SIZE),
-                        interpolation=cv2.INTER_AREA,
-                    )
-
-                    crops.append(face)
-                    frames.append(frame)
-                    boxes.append(box)
-
-                predictions = self._infer_batch(
-                    crops,
-                    mel_chunks[batch_start:batch_end],
-                )
-
-                for prediction, frame, box in zip(
-                    predictions,
-                    frames,
-                    boxes,
-                ):
-                    bx1, by1, bx2, by2 = box
-
-                    generated = (
-                        prediction * 255.0
-                    ).astype(np.uint8)
-
-                    generated = cv2.resize(
-                        generated,
-                        (bx2 - bx1, by2 - by1),
-                        interpolation=cv2.INTER_CUBIC,
-                    )
-
-                    resized_mask = cv2.resize(
-                        mask,
-                        (bx2 - bx1, by2 - by1),
-                        interpolation=cv2.INTER_LINEAR,
-                    )
-
-                    original = frame[by1:by2, bx1:bx2].astype(
-                        np.float32
-                    )
-
-                    generated = generated.astype(np.float32)
-
-                    blended = (
-                        original * (1.0 - resized_mask)
-                        + generated * resized_mask
-                    )
-
-                    frame[by1:by2, bx1:bx2] = np.clip(
-                        blended,
-                        0,
-                        255,
-                    ).astype(np.uint8)
-
-                    writer.write(frame)
-
-            writer.release()
-
-            command = [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(temporary_video),
-                "-i",
-                str(audio_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-r",
-                str(FPS),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "18",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                str(output_path),
-            ]
-
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
+            predictions = self._predict_batch(
+                batch_faces,
+                batch_mels,
             )
 
-            if result.returncode != 0:
-                raise RuntimeError(
-                    "FFmpeg mux failed:\n"
-                    + result.stderr[-4000:]
+            for original_frame, prediction, face_box in zip(
+                batch_frames,
+                predictions,
+                batch_boxes,
+            ):
+                rendered = self._blend_face(
+                    original_frame,
+                    prediction,
+                    face_box,
                 )
 
+                writer.write(
+                    self._resize_output(rendered)
+                )
+
+            batch_faces.clear()
+            batch_mels.clear()
+            batch_frames.clear()
+            batch_boxes.clear()
+
+        try:
+            for frame_index, mel_chunk in enumerate(mel_chunks):
+                target_source_index = (
+                    first_source_index
+                    + int(round(frame_index * source_fps / FPS))
+                ) % source_count
+
+                if target_source_index < current_source_index:
+                    capture.set(
+                        cv2.CAP_PROP_POS_FRAMES,
+                        target_source_index,
+                    )
+                    current_source_index = target_source_index
+
+                while current_source_index < target_source_index:
+                    ok = capture.grab()
+
+                    if not ok:
+                        capture.set(
+                            cv2.CAP_PROP_POS_FRAMES,
+                            0,
+                        )
+                        current_source_index = 0
+                        continue
+
+                    current_source_index += 1
+
+                ok, frame = capture.retrieve()
+
+                if not ok:
+                    capture.set(
+                        cv2.CAP_PROP_POS_FRAMES,
+                        target_source_index,
+                    )
+                    current_source_index = target_source_index
+                    ok, frame = capture.read()
+
+                if not ok or frame is None:
+                    raise RuntimeError(
+                        f"Could not read source frame {target_source_index}"
+                    )
+
+                box = self._crop_box(frame, speaker)
+                face = self._prepare_face(frame, box)
+
+                batch_faces.append(face)
+                batch_mels.append(mel_chunk)
+                batch_frames.append(frame.copy())
+                batch_boxes.append(box)
+
+                if len(batch_faces) >= BATCH_SIZE:
+                    flush_batch()
+
+            flush_batch()
+
         finally:
+            capture.release()
             writer.release()
-            temporary_video.unlink(missing_ok=True)
 
-        if not output_path.is_file() or output_path.stat().st_size < 128:
-            raise RuntimeError("Wav2Lip output was not created.")
+        if not silent_path.is_file() or silent_path.stat().st_size < 1024:
+            raise RuntimeError("Wav2Lip generated an empty video.")
 
-        print(
-            f"[wav2lip] Rendered {speaker}: "
-            f"{target_frames} frames",
-            flush=True,
+        command = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(silent_path),
+            "-i", str(audio_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
         )
 
-        return output_path
+        silent_path.unlink(missing_ok=True)
+
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Wav2Lip audio mux failed:\n"
+                + result.stderr[-4000:]
+            )
+
+        if not output_path.is_file() or output_path.stat().st_size < 1024:
+            raise RuntimeError("Wav2Lip output validation failed.")
+
+        print(
+            f"[wav2lip] Complete: {speaker} | "
+            f"{len(mel_chunks)} frames | {cache_key[:12]}",
+            flush=True,
+        )
