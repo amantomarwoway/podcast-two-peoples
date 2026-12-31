@@ -207,7 +207,12 @@ class RhubarbLipSync:
             try:
                 start = max(0.0, float(cue["start"]))
                 end = max(start, float(cue["end"]))
-                shape = str(cue["mouth"]).upper()
+
+                # Rhubarb JSON uses "value" for the mouth shape.
+                # Keep "mouth" as a fallback for older/custom cue files.
+                shape = str(
+                    cue.get("value", cue.get("mouth", "X"))
+                ).upper().strip()
 
             except (KeyError, TypeError, ValueError):
                 continue
@@ -222,8 +227,12 @@ class RhubarbLipSync:
             })
 
         if not normalized:
+            sample = cues[:3]
+
             raise RuntimeError(
-                f"Rhubarb cues contain no usable mouth shapes: {audio}"
+                f"Rhubarb cues contain no usable mouth shapes: {audio}. "
+                f"Available sprite shapes: {sorted(self.sprites.keys())}. "
+                f"Sample returned cues: {sample}"
             )
 
         return normalized
