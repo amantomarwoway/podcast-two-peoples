@@ -1,4 +1,4 @@
-
+```python
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,7 @@ import numpy as np
 
 from universal_detection import UniversalFaceDetector
 from speaker_face_detection import (
-    detect_speaker_boxes,
+       detect_speaker_boxes,
     ALGORITHM_VERSION,
 )
 
@@ -161,23 +161,15 @@ def normalize_source_video(
 def _patch_wav2lip_missing_face_passthrough(
     inference_file: Path,
 ) -> None:
-    """
-    Patch only the Wav2Lip output loop that writes generated faces.
+    """Patch Wav2Lip output to preserve the original face outside the mouth."""
 
-    The AST locates the exact loop, so both tab-indented and
-    space-indented upstream versions are supported.
-    """
-
-    source = inference_file.read_text(
-        encoding="utf-8"
-    )
+    source = inference_file.read_text(encoding="utf-8")
 
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise RuntimeError(
-            "Cannot parse upstream Wav2Lip inference.py; "
-            "refusing to apply an unsafe patch."
+            "Cannot parse upstream Wav2Lip inference.py; refusing an unsafe patch."
         ) from exc
 
     target_loop = None
@@ -186,25 +178,19 @@ def _patch_wav2lip_missing_face_passthrough(
         if not isinstance(node, ast.For):
             continue
 
-        target_names = []
+        if not isinstance(node.target, (ast.Tuple, ast.List)):
+            continue
 
-        if isinstance(node.target, (ast.Tuple, ast.List)):
-            target_names = [
-                item.id if isinstance(item, ast.Name) else None
-                for item in node.target.elts
-            ]
-
+        target_names = [
+            item.id if isinstance(item, ast.Name) else None
+            for item in node.target.elts
+        ]
         if target_names != ["p", "f", "c"]:
             continue
 
         call = node.iter
-
-        if not isinstance(call, ast.Call):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
             continue
-
-        if not isinstance(call.func, ast.Name):
-            continue
-
         if call.func.id != "zip":
             continue
 
@@ -212,7 +198,6 @@ def _patch_wav2lip_missing_face_passthrough(
             item.id if isinstance(item, ast.Name) else None
             for item in call.args
         ]
-
         if argument_names == ["pred", "frames", "coords"]:
             target_loop = node
             break
@@ -220,111 +205,88 @@ def _patch_wav2lip_missing_face_passthrough(
     if target_loop is None:
         raise RuntimeError(
             "Could not safely locate Wav2Lip output loop "
-            "for (p, f, c) in zip(pred, frames, coords). "
-            "Upstream inference.py may have changed."
+            "for (p, f, c) in zip(pred, frames, coords)."
         )
 
-    first_statement = (
-        target_loop.body[0]
-        if target_loop.body
-        else None
-    )
-
-    already_patched = False
-
-    if isinstance(first_statement, ast.If):
-        test = first_statement.test
-
-        if (
-            isinstance(test, ast.Compare)
-            and isinstance(test.left, ast.Name)
-            and test.left.id == "c"
-            and len(test.ops) == 1
-            and isinstance(test.ops[0], ast.Is)
-            and len(test.comparators) == 1
-            and isinstance(test.comparators[0], ast.Constant)
-            and test.comparators[0].value is None
-        ):
-            has_original_write = any(
-                isinstance(item, ast.Call)
-                and isinstance(item.func, ast.Attribute)
-                and isinstance(item.func.value, ast.Name)
-                and item.func.value.id == "out"
-                and item.func.attr == "write"
-                for item in ast.walk(first_statement)
-            )
-
-            has_continue = any(
-                isinstance(item, ast.Continue)
-                for item in ast.walk(first_statement)
-            )
-
-            if has_original_write and has_continue:
-                already_patched = True
-            else:
-                raise RuntimeError(
-                    "A partial or incompatible None-coordinate "
-                    "patch already exists in inference.py."
-                )
-
-    if already_patched:
-        log(
-            "[Wav2Lip] Missing-face passthrough patch "
-            "already present."
-        )
+    if any(
+        isinstance(item, ast.Name)
+        and item.id == "__podcast_mouth_mask_patch__"
+        for statement in target_loop.body
+        for item in ast.walk(statement)
+    ):
+        log("[Wav2Lip] Feathered mouth-region compositing patch already present.")
         return
 
     lines = source.splitlines(keepends=True)
-
     loop_line_index = target_loop.lineno - 1
 
     if loop_line_index < 0 or loop_line_index >= len(lines):
-        raise RuntimeError(
-            "Invalid Wav2Lip output-loop line number."
-        )
+        raise RuntimeError("Invalid Wav2Lip output-loop line number.")
 
     line = lines[loop_line_index]
-
     match = re.match(r"^[ \t]*", line)
-
     indent = match.group(0) if match else ""
-
     indent_unit = "\t" if "\t" in indent else "    "
+    inner = indent + indent_unit
+    body = inner + indent_unit
 
-    inner_indent = indent + indent_unit
-    body_indent = inner_indent + indent_unit
+    statements = [
+        "__podcast_mouth_mask_patch__ = True",
+        "if c is None:",
+        "    out.write(f)",
+        "    continue",
+        "y1, y2, x1, x2 = (int(v) for v in c)",
+        "frame_h, frame_w = f.shape[:2]",
+        "y1 = max(0, min(frame_h, y1))",
+        "y2 = max(0, min(frame_h, y2))",
+        "x1 = max(0, min(frame_w, x1))",
+        "x2 = max(0, min(frame_w, x2))",
+        "if y2 <= y1 or x2 <= x1:",
+        "    out.write(f)",
+        "    continue",
+        "generated_face = cv2.resize(",
+        "    p, (x2 - x1, y2 - y1), interpolation=cv2.INTER_CUBIC",
+        ")",
+        "original_face = f[y1:y2, x1:x2]",
+        "face_h, face_w = original_face.shape[:2]",
+        "if original_face.size == 0 or generated_face.shape[:2] != (face_h, face_w):",
+        "    out.write(f)",
+        "    continue",
+        "mouth_mask = np.zeros((face_h, face_w), dtype=np.float32)",
+        "mouth_center = (face_w // 2, int(face_h * 0.73))",
+        "mouth_axes = (max(1, int(face_w * 0.34)), max(1, int(face_h * 0.19)))",
+        "cv2.ellipse(mouth_mask, mouth_center, mouth_axes, 0, 0, 360, 1.0, -1)",
+        "blur_sigma = max(1.0, min(face_w, face_h) * 0.035)",
+        "mouth_mask = cv2.GaussianBlur(mouth_mask, (0, 0), sigmaX=blur_sigma, sigmaY=blur_sigma)",
+        "alpha = mouth_mask[:, :, None]",
+        "blended_face = (",
+        "    original_face.astype(np.float32) * (1.0 - alpha)",
+        "    + generated_face.astype(np.float32) * alpha",
+        ")",
+        "f[y1:y2, x1:x2] = np.clip(blended_face, 0, 255).astype(np.uint8)",
+        "out.write(f)",
+        "continue",
+    ]
 
-    patch = (
-        f"{inner_indent}if c is None:\n"
-        f"{body_indent}out.write(f)\n"
-        f"{body_indent}continue\n"
+    patch = "".join(
+        f"{inner}{statement}\n"
+        for statement in statements
     )
-
-    # Insert directly after the for-loop header.
-    lines.insert(
-        target_loop.lineno,
-        patch,
-    )
-
+    # The injected block is indented one level inside the for-loop;
+    # nested statements carry their own four-space indentation.
+    lines.insert(target_loop.lineno, patch)
     patched_source = "".join(lines)
 
     try:
         ast.parse(patched_source)
     except SyntaxError as exc:
         raise RuntimeError(
-            "Wav2Lip passthrough patch produced invalid Python; "
+            "Mouth-region compositing patch produced invalid Python; "
             "the original inference.py was not overwritten."
         ) from exc
 
-    inference_file.write_text(
-        patched_source,
-        encoding="utf-8",
-    )
-
-    log(
-        "[Wav2Lip] Missing-face passthrough patch installed "
-        "before inference import."
-    )
+    inference_file.write_text(patched_source, encoding="utf-8")
+    log("[Wav2Lip] Feathered mouth-region compositing patch installed.")
 
 
 def load_inference(checkpoint: Path):
