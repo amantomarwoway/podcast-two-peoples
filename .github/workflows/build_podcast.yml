@@ -1,3 +1,4 @@
+
 name: Build Rohan Tarun Podcast
 
 on:
@@ -135,23 +136,36 @@ jobs:
               -O /tmp/wav2lip-checkpoints \
               --remaining-ok
 
-            CHECKPOINT=$(find /tmp/wav2lip-checkpoints \
+            GAN_CHECKPOINT=$(find /tmp/wav2lip-checkpoints \
               -type f \
-              -name "wav2lip.pth" \
+              -name "Wav2Lip-SD-GAN.pt" \
               -print -quit)
 
-            if [ -z "$CHECKPOINT" ]; then
-              echo "::error::Official wav2lip.pth checkpoint was not found."
+            NOGAN_CHECKPOINT=$(find /tmp/wav2lip-checkpoints \
+              -type f \
+              -name "Wav2Lip-SD-NOGAN.pt" \
+              -print -quit)
+
+            if [ -n "$GAN_CHECKPOINT" ]; then
+              CHECKPOINT="$GAN_CHECKPOINT"
+              echo "Selected primary GAN checkpoint."
+            elif [ -n "$NOGAN_CHECKPOINT" ]; then
+              CHECKPOINT="$NOGAN_CHECKPOINT"
+              echo "::warning::GAN checkpoint unavailable; using NOGAN fallback."
+            else
+              echo "::error::No supported Wav2Lip checkpoint found."
               find /tmp/wav2lip-checkpoints -maxdepth 3 -type f
               exit 1
             fi
 
             cp "$CHECKPOINT" models/wav2lip.pth
+          else
+            echo "Using cached Wav2Lip checkpoint."
           fi
 
           test -s models/wav2lip.pth
 
-          echo "Wav2Lip checkpoint available:"
+          echo "Wav2Lip checkpoint ready:"
           ls -lh models/wav2lip.pth
 
       - name: Validate podcast input files
