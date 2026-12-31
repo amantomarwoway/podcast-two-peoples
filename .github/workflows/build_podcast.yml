@@ -114,8 +114,11 @@ jobs:
           print("PyTorch, Transformers, OpenCV and MediaPipe checks passed.")
           PY
 
+      # FIX: Keep Rhubarb's required res directory beside the executable.
       - name: Download Rhubarb Lip Sync
         run: |
+          set -e
+
           mkdir -p bin/rhubarb-extract
 
           wget -q -L \
@@ -124,15 +127,58 @@ jobs:
 
           unzip -q /tmp/rhubarb-linux.zip -d bin/rhubarb-extract
 
+          echo "Searching for Rhubarb executable..."
+
           RHUBARB_PATH=$(find bin/rhubarb-extract -type f -name rhubarb -print -quit)
 
-          test -n "$RHUBARB_PATH"
+          if [ -z "$RHUBARB_PATH" ]; then
+            echo "::error::Rhubarb executable was not found in downloaded archive."
+            find bin/rhubarb-extract -maxdepth 4 -type f
+            exit 1
+          fi
 
+          echo "Found executable: $RHUBARB_PATH"
+
+          echo "Searching for required PocketSphinx dictionary..."
+
+          RHUBARB_DICT=$(find bin/rhubarb-extract \
+            -type f \
+            -path '*/res/sphinx/cmudict-en-us.dict' \
+            -print -quit)
+
+          if [ -z "$RHUBARB_DICT" ]; then
+            echo "::error::Rhubarb PocketSphinx dictionary is missing from the release archive."
+            find bin/rhubarb-extract -maxdepth 6 -type f
+            exit 1
+          fi
+
+          echo "Found dictionary: $RHUBARB_DICT"
+
+          # Install executable at the expected path.
           cp "$RHUBARB_PATH" bin/rhubarb
           chmod +x bin/rhubarb
 
+          # Copy the complete Rhubarb resource directory.
+          # Rhubarb expects: bin/res/sphinx/cmudict-en-us.dict
+          RHUBARB_RES_DIR="${RHUBARB_DICT%/sphinx/cmudict-en-us.dict}"
+
+          rm -rf bin/res
+          cp -a "$RHUBARB_RES_DIR" bin/res
+
+          # Validate executable and PocketSphinx resources before pipeline starts.
+          test -x bin/rhubarb
+          test -s bin/res/sphinx/cmudict-en-us.dict
+
+          echo "Checking Rhubarb version..."
           bin/rhubarb --version
 
+          echo "Checking Rhubarb resource installation..."
+          ls -lh bin/rhubarb
+          ls -lh bin/res/sphinx/cmudict-en-us.dict
+
+          echo "Rhubarb executable and PocketSphinx resources installed successfully."
+
+          # Safe to remove extracted archive only after copying all required files.
           rm -rf bin/rhubarb-extract /tmp/rhubarb-linux.zip
 
       - name: Validate podcast input files
