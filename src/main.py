@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Two-speaker podcast renderer with phased TTS, lip-sync and visual effects."""
 
@@ -553,9 +552,10 @@ def lipsync_signature(
         "keyframe_interval": FACE_KEYFRAME_INTERVAL,
         "source_offset_frames": int(source_offset_frames),
         "nosmooth": True,
+        # Force regeneration: previous cache used a full-face rectangular paste.
+        "face_compositing": "feathered-mouth-region-v1",
+        "face_tracking": "temporally-stabilized-v1",
     })
-
-
 def make_lipsync(
     speaker: str,
     audio_path: Path,
@@ -912,6 +912,8 @@ def generate_all_lipsync(
 # ============================================================
 
 def assemble_video(clips: list[Path]) -> None:
+    """Join dialogue clips with frame-accurate hard cuts and continuous audio."""
+
     if not clips:
         raise RuntimeError(
             "No dialogue clips to assemble."
@@ -920,16 +922,6 @@ def assemble_video(clips: list[Path]) -> None:
     if len(clips) == 1:
         shutil.copy2(clips[0], FINAL)
         return
-
-    lengths = [
-        duration(path)
-        for path in clips
-    ]
-
-    transition = min(
-        TRANSITION,
-        min(lengths) / 3.0,
-    )
 
     inputs: list[str] = []
 
@@ -947,45 +939,28 @@ def assemble_video(clips: list[Path]) -> None:
             "settb=AVTB,setpts=PTS-STARTPTS"
             f"[v{index}]"
         )
-
         filters.append(
             f"[{index}:a]"
-            "aresample=44100,asetpts=PTS-STARTPTS"
+            "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "asetpts=PTS-STARTPTS"
             f"[a{index}]"
         )
 
-    current_v = "v0"
-    current_a = "a0"
-    elapsed = lengths[0]
+    video_inputs = "".join(
+        f"[v{index}]"
+        for index in range(len(clips))
+    )
+    audio_inputs = "".join(
+        f"[a{index}]"
+        for index in range(len(clips))
+    )
 
-    for index in range(1, len(clips)):
-        offset = max(
-            0.0,
-            elapsed - transition,
-        )
-
-        next_v = f"vx{index}"
-        next_a = f"ax{index}"
-
-        filters.append(
-            f"[{current_v}][v{index}]"
-            f"xfade=transition=fade:"
-            f"duration={transition}:"
-            f"offset={offset:.4f}"
-            f"[{next_v}]"
-        )
-
-        filters.append(
-            f"[{current_a}][a{index}]"
-            f"acrossfade=d={transition}:"
-            "c1=tri:c2=tri"
-            f"[{next_a}]"
-        )
-
-        current_v = next_v
-        current_a = next_a
-
-        elapsed += lengths[index] - transition
+    filters.append(
+        f"{video_inputs}concat=n={len(clips)}:v=1:a=0[vout]"
+    )
+    filters.append(
+        f"{audio_inputs}concat=n={len(clips)}:v=0:a=1[aout]"
+    )
 
     FINAL.unlink(missing_ok=True)
 
@@ -998,11 +973,11 @@ def assemble_video(clips: list[Path]) -> None:
             *inputs,
             "-filter_complex",
             ";".join(filters),
-            "-map", f"[{current_v}]",
-            "-map", f"[{current_a}]",
+            "-map", "[vout]",
+            "-map", "[aout]",
             "-c:v", "libx264",
             "-preset", "veryfast",
-            "-crf", "19",
+            "-crf", "18",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "192k",
@@ -1023,10 +998,6 @@ def assemble_video(clips: list[Path]) -> None:
             "Assembled podcast video is invalid."
         )
 
-
-# ============================================================
-# FINAL VALIDATION AND MAIN
-# ============================================================
 
 def validate_output() -> None:
     if not valid_media(
