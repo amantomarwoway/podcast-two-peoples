@@ -20,8 +20,8 @@ HEIGHT = 720
 
 SHAPES = tuple("ABCDEFGHX")
 
-SPRITE_VERSION = "shared-mouth-pack-v1"
-TRACKER_VERSION = "facemesh-every-frame-hands-every-3-v1"
+SPRITE_VERSION = "shared-mouth-pack-v2"
+TRACKER_VERSION = "speaker-locked-smoothed-mouth-v2"
 
 
 class RhubarbLipSync:
@@ -47,6 +47,9 @@ class RhubarbLipSync:
 
         self.sprites = self._load_sprites()
         self._normalized_cache: dict[str, Path] = {}
+        self._geometry_state: dict[
+            str, tuple[float, float, float, float]
+        ] = {}
 
     def _find_sprite(self, shape: str) -> Path:
         candidates = (
@@ -208,8 +211,6 @@ class RhubarbLipSync:
                 start = max(0.0, float(cue["start"]))
                 end = max(start, float(cue["end"]))
 
-                # Rhubarb JSON uses "value" for the mouth shape.
-                # Keep "mouth" as a fallback for older/custom cue files.
                 shape = str(
                     cue.get("value", cue.get("mouth", "X"))
                 ).upper().strip()
@@ -353,55 +354,65 @@ class RhubarbLipSync:
         speaker: str,
         previous_center: tuple[float, float] | None,
     ) -> tuple[Any | None, tuple[float, float] | None]:
-
+        """
+        Keep each speaker attached to their known half of the two-person frame.
+        Rohan is on the right; Tarun is on the left.
+        """
         if not faces:
             return None, previous_center
 
-        centers = [
-            (
+        normalized_speaker = speaker.strip().lower()
+
+        if normalized_speaker not in {"rohan", "tarun"}:
+            raise ValueError(
+                f"Unsupported speaker '{speaker}'. "
+                "Expected 'rohan' or 'tarun'."
+            )
+
+        midpoint = WIDTH * 0.50
+        side_candidates = []
+
+        for face in faces:
+            center = (
                 float(face.landmark[1].x) * WIDTH,
                 float(face.landmark[1].y) * HEIGHT,
-                face,
             )
-            for face in faces
-        ]
+
+            x, y = center
+
+            if normalized_speaker == "rohan" and x >= midpoint:
+                side_candidates.append((x, y, face))
+
+            elif normalized_speaker == "tarun" and x <= midpoint:
+                side_candidates.append((x, y, face))
+
+        if not side_candidates:
+            return None, previous_center
 
         if previous_center is None:
-            # Rohan starts on the right; Tarun starts on the left.
             selected = (
-                max(centers, key=lambda item: item[0])
-                if speaker == "rohan"
-                else min(centers, key=lambda item: item[0])
+                max(side_candidates, key=lambda item: item[0])
+                if normalized_speaker == "rohan"
+                else min(side_candidates, key=lambda item: item[0])
             )
 
-            if len(centers) == 1:
-                on_expected_side = (
-                    selected[0] >= WIDTH * 0.50
-                    if speaker == "rohan"
-                    else selected[0] <= WIDTH * 0.50
-                )
+            return selected[2], (selected[0], selected[1])
 
-                if not on_expected_side:
-                    return None, None
+        selected = min(
+            side_candidates,
+            key=lambda item: math.dist(
+                previous_center,
+                (item[0], item[1]),
+            ),
+        )
 
-        else:
-            selected = min(
-                centers,
-                key=lambda item: math.dist(
-                    previous_center,
-                    (item[0], item[1]),
-                ),
-            )
+        distance = math.dist(
+            previous_center,
+            (selected[0], selected[1]),
+        )
 
-            # Never silently switch to the other person when the target disappears.
-            if (
-                math.dist(
-                    previous_center,
-                    (selected[0], selected[1]),
-                )
-                > WIDTH * 0.22
-            ):
-                return None, previous_center
+        if distance > WIDTH * 0.12:
+            return None, previous_center
 
         return selected[2], (selected[0], selected[1])
 
@@ -507,6 +518,7 @@ class RhubarbLipSync:
         face: Any | None,
         shape: str,
         hand_mask: np.ndarray | None,
+        speaker: str = "rohan",
     ) -> np.ndarray:
 
         if face is None:
@@ -519,13 +531,38 @@ class RhubarbLipSync:
 
         cx, cy, mouth_width, angle = geometry
 
+        previous = self._geometry_state.get(speaker)
+        smoothing = 0.28
+
+        if previous is not None:
+            cx = previous[0] + smoothing * (cx - previous[0])
+            cy = previous[1] + smoothing * (cy - previous[1])
+
+            mouth_width = (
+                previous[2]
+                + smoothing * (mouth_width - previous[2])
+            )
+
+            angle_delta = (
+                (angle - previous[3] + 180.0) % 360.0
+            ) - 180.0
+
+            angle = previous[3] + smoothing * angle_delta
+
+        self._geometry_state[speaker] = (
+            cx,
+            cy,
+            mouth_width,
+            angle,
+        )
+
         sprite = self.sprites[shape]
 
         sh, sw = sprite.shape[:2]
 
         target_w = max(
             12,
-            int(round(mouth_width * 1.22)),
+            int(round(mouth_width * 1.10)),
         )
 
         target_h = max(
@@ -547,7 +584,7 @@ class RhubarbLipSync:
         alpha = resized[:, :, 3]
 
         matrix = cv2.getRotationMatrix2D(
-            (target_w / 2, target_h / 2),
+            (target_w / 2.0, target_h / 2.0),
             angle,
             1.0,
         )
@@ -558,6 +595,7 @@ class RhubarbLipSync:
             (target_w, target_h),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
         )
 
         rotated_alpha = cv2.warpAffine(
@@ -566,6 +604,13 @@ class RhubarbLipSync:
             (target_w, target_h),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+
+        rotated_alpha = cv2.GaussianBlur(
+            rotated_alpha,
+            (3, 3),
+            0.65,
         )
 
         x1 = int(round(cx - target_w / 2))
@@ -588,28 +633,63 @@ class RhubarbLipSync:
         sx2 = sx1 + (fx2 - fx1)
         sy2 = sy1 + (fy2 - fy1)
 
-        roi = frame[fy1:fy2, fx1:fx2]
+        original_roi = frame[fy1:fy2, fx1:fx2].copy()
 
         overlay = rotated_rgb[
             sy1:sy2,
             sx1:sx2,
         ]
 
-        a = (
+        alpha_roi = (
             rotated_alpha[sy1:sy2, sx1:sx2]
             .astype(np.float32)
             / 255.0
         )[:, :, None]
 
-        blended = (
-            overlay.astype(np.float32) * a
-            + roi.astype(np.float32) * (1.0 - a)
-        ).astype(np.uint8)
+        # Remove the original mouth before compositing the replacement.
+        cleanup_mask = np.zeros(
+            (fy2 - fy1, fx2 - fx1),
+            dtype=np.uint8,
+        )
 
-        # Restore detected hand pixels above the PNG mouth.
+        ellipse_center = (
+            int(round(cx)) - fx1,
+            int(round(cy)) - fy1,
+        )
+
+        ellipse_axes = (
+            max(3, int(round(target_w * 0.58))),
+            max(3, int(round(target_h * 0.72))),
+        )
+
+        cv2.ellipse(
+            cleanup_mask,
+            ellipse_center,
+            ellipse_axes,
+            angle,
+            0,
+            360,
+            255,
+            -1,
+            lineType=cv2.LINE_AA,
+        )
+
+        cleaned_roi = cv2.inpaint(
+            original_roi,
+            cleanup_mask,
+            3,
+            cv2.INPAINT_TELEA,
+        )
+
+        blended = (
+            overlay.astype(np.float32) * alpha_roi
+            + cleaned_roi.astype(np.float32) * (1.0 - alpha_roi)
+        ).clip(0, 255).astype(np.uint8)
+
+        # Restore hands in front of the mouth sprite.
         if hand_mask is not None:
             hand = hand_mask[fy1:fy2, fx1:fx2] > 0
-            blended[hand] = roi[hand]
+            blended[hand] = original_roi[hand]
 
         result = frame.copy()
 
@@ -752,6 +832,9 @@ class RhubarbLipSync:
 
         last_hand_mask = None
         cue_index = 0
+
+        self._geometry_state.pop(speaker, None)
+
         previous_face_center = None
         frames_written = 0
 
@@ -780,8 +863,7 @@ class RhubarbLipSync:
                     cv2.COLOR_BGR2RGB,
                 )
 
-                # Landmark models run at half resolution.
-                # Coordinates remain normalized and map to 1280x720.
+                # Run landmark models at half resolution.
                 tracking_rgb = cv2.resize(
                     rgb,
                     (640, 360),
@@ -823,6 +905,7 @@ class RhubarbLipSync:
                     face,
                     shape,
                     last_hand_mask,
+                    speaker=speaker,
                 )
 
                 writer.write(rendered)
