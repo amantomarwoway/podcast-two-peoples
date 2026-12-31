@@ -1,6 +1,6 @@
-#!/usr/bin/env python3
-"""Two-speaker podcast renderer with phased TTS, lip-sync and visual effects."""
 
+#!/usr/bin/env python3
+"""Two-speaker podcast renderer: Kokoro TTS -> Rhubarb mouth animation -> final MP4."""
 from __future__ import annotations
 
 import hashlib
@@ -8,7 +8,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,47 +15,28 @@ import numpy as np
 import soundfile as sf
 from kokoro import KPipeline
 
+from vector_lipsync import RhubarbLipSync, SPRITE_VERSION, TRACKER_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUT = ROOT / "input"
 TEMP = ROOT / "temp"
 CACHE = TEMP / "cache"
-
 AUDIO_CACHE = CACHE / "audio"
 LIPSYNC_CACHE = CACHE / "lipsync"
-
 SEGMENTS = TEMP / "segments"
-
 OUTPUT = ROOT / "output"
 FINAL = OUTPUT / "final_podcast.mp4"
 
 ROHAN_VIDEO = INPUT / "rohan_clip.mp4"
 TARUN_VIDEO = INPUT / "tarun_clip.mp4"
 SCRIPT = INPUT / "rohan_tarun_speech.txt"
-
-WAV2LIP_DIR = ROOT / "Wav2Lip"
-WAV2LIP_CHECKPOINT = (
-    WAV2LIP_DIR / "checkpoints" / "wav2lip_gan.pth"
-)
-WAV2LIP_FACE_MODEL = (
-    WAV2LIP_DIR / "face_detection" / "detection" / "sfd" / "s3fd.pth"
-)
+MOUTH_SHAPES = tuple("ABCDEFGHX")
+RHUBARB_BIN = ROOT / "bin" / "rhubarb"
 
 FPS = 25
-WIDTH = 1280
-HEIGHT = 720
 SAMPLE_RATE = 24000
-
-TRANSITION = 0.35
-
-# Invalidate older fixed-left/right face-selection cache entries.
-CACHE_VERSION = "podcast-phased-cache-v6-dynamic-face-tracking"
-
+CACHE_VERSION = "podcast-rhubarb-shared-mouth-pack-v1"
 KOKORO_MODEL = "hexgrad/Kokoro-82M"
-WAV2LIP_MODEL = "wav2lip_gan"
-
-FACE_SELECTION_VERSION = "sfd-universal-template-klt-speaker-roi-v2"
-FACE_KEYFRAME_INTERVAL = 10
 
 VOICES = {
     "rohan": {"voice": "hm_psi", "speed": 0.93},
@@ -83,8 +63,8 @@ def run(command: list[str], label: str) -> None:
     if result.returncode:
         raise RuntimeError(
             f"{label} failed (exit {result.returncode}):\n"
-            f"STDOUT:\n{result.stdout[-5000:]}\n"
-            f"STDERR:\n{result.stderr[-7000:]}"
+            f"STDOUT:\n{result.stdout[-4000:]}\n"
+            f"STDERR:\n{result.stderr[-6000:]}"
         )
 
 
@@ -135,16 +115,15 @@ def probe(path: Path) -> dict[str, Any]:
 
     if result.returncode:
         raise RuntimeError(
-            f"ffprobe failed for {path}: {result.stderr[-3000:]}"
+            f"ffprobe failed for {path}: {result.stderr[-2500:]}"
         )
 
     return json.loads(result.stdout)
 
 
 def duration(path: Path) -> float:
-    data = probe(path)
     value = float(
-        data.get("format", {}).get("duration", 0) or 0
+        probe(path).get("format", {}).get("duration", 0) or 0
     )
 
     if value <= 0:
@@ -155,16 +134,19 @@ def duration(path: Path) -> float:
 
 def valid_media(
     path: Path,
+    *,
     require_video: bool = False,
     require_audio: bool = False,
     expected_duration: float | None = None,
 ) -> bool:
+
     if not path.is_file() or path.stat().st_size < 128:
         return False
 
     try:
         data = probe(path)
         streams = data.get("streams", [])
+
         types = {
             stream.get("codec_type")
             for stream in streams
@@ -213,6 +195,7 @@ def cache_hit(
     require_audio: bool = False,
     expected_duration: float | None = None,
 ) -> bool:
+
     meta_path = cache_sidecar(path)
 
     if not path.is_file() or not meta_path.is_file():
@@ -228,9 +211,9 @@ def cache_hit(
             and meta.get("sha256") == file_sha256(path)
             and valid_media(
                 path,
-                require_video,
-                require_audio,
-                expected_duration,
+                require_video=require_video,
+                require_audio=require_audio,
+                expected_duration=expected_duration,
             )
         )
 
@@ -244,12 +227,13 @@ def cache_hit(
 
 
 def write_cache_metadata(path: Path, sig: str) -> None:
-    meta_path = cache_sidecar(path)
-    temp_meta = meta_path.with_suffix(
-        meta_path.suffix + ".tmp"
+    sidecar = cache_sidecar(path)
+
+    temporary = sidecar.with_suffix(
+        sidecar.suffix + ".tmp"
     )
 
-    temp_meta.write_text(
+    temporary.write_text(
         json.dumps(
             {
                 "version": CACHE_VERSION,
@@ -261,7 +245,7 @@ def write_cache_metadata(path: Path, sig: str) -> None:
         encoding="utf-8",
     )
 
-    temp_meta.replace(meta_path)
+    temporary.replace(sidecar)
 
 
 def validate_inputs() -> None:
@@ -269,14 +253,30 @@ def validate_inputs() -> None:
         ROHAN_VIDEO,
         TARUN_VIDEO,
         SCRIPT,
-        WAV2LIP_CHECKPOINT,
-        WAV2LIP_FACE_MODEL,
+        RHUBARB_BIN,
     )
 
     for path in required:
         if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError(
                 f"Required file missing or empty: {path}"
+            )
+
+    for shape in MOUTH_SHAPES:
+        names = (
+            f"{shape.lower()}_png.png",
+            f"{shape.lower()}_png",
+            f"{shape.lower()}.png",
+            shape.lower(),
+        )
+
+        if not any(
+            (INPUT / name).is_file()
+            for name in names
+        ):
+            raise FileNotFoundError(
+                f"Missing mouth PNG for shape {shape}; "
+                f"expected input/{shape.lower()}_png.png"
             )
 
     for path in (ROHAN_VIDEO, TARUN_VIDEO):
@@ -292,11 +292,27 @@ def validate_inputs() -> None:
             f"Validate {path.name}",
         )
 
+    version = subprocess.run(
+        [str(RHUBARB_BIN), "--version"],
+        capture_output=True,
+        text=True,
+    )
+
+    if version.returncode:
+        raise RuntimeError(
+            f"Rhubarb executable failed: {version.stderr[-2000:]}"
+        )
+
+    log(
+        f"[rhubarb] "
+        f"{version.stdout.strip() or version.stderr.strip()}"
+    )
+
 
 def parse_script() -> list[dict[str, str]]:
     source = SCRIPT.read_text(encoding="utf-8-sig")
-    turns: list[dict[str, str]] = []
 
+    turns: list[dict[str, str]] = []
     speaker: str | None = None
     lines: list[str] = []
 
@@ -378,7 +394,7 @@ def get_kokoro():
 
 
 # ============================================================
-# PHASE 1: GENERATE ALL DIALOGUE AUDIO
+# PHASE 1 — ALL KOKORO SPEECH
 # ============================================================
 
 def tts_signature(text: str, speaker: str) -> str:
@@ -401,6 +417,7 @@ def synthesize_speech(
     speaker: str,
     target: Path,
 ) -> None:
+
     config = VOICES[speaker]
     chunks = []
 
@@ -442,34 +459,41 @@ def synthesize_speech(
 
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    temp_path = target.with_name(
+    temporary = target.with_name(
         target.stem + ".tmp.wav"
     )
 
     sf.write(
-        str(temp_path),
+        str(temporary),
         combined,
         SAMPLE_RATE,
         subtype="PCM_16",
     )
 
-    if not valid_media(temp_path, require_audio=True):
-        temp_path.unlink(missing_ok=True)
+    if not valid_media(
+        temporary,
+        require_audio=True,
+    ):
+        temporary.unlink(missing_ok=True)
+
         raise RuntimeError(
             f"Generated TTS audio failed validation: {target}"
         )
 
-    temp_path.replace(target)
+    temporary.replace(target)
 
 
 def get_speech(text: str, speaker: str) -> Path:
     sig = tts_signature(text, speaker)
     target = AUDIO_CACHE / f"{sig}.wav"
 
-    if cache_hit(target, sig, require_audio=True):
+    if cache_hit(
+        target,
+        sig,
+        require_audio=True,
+    ):
         log(
-            f"[tts-cache] HIT speaker={speaker} "
-            f"key={sig[:12]}"
+            f"[tts-cache] HIT speaker={speaker} key={sig[:12]}"
         )
         return target
 
@@ -490,27 +514,26 @@ def get_speech(text: str, speaker: str) -> Path:
 def generate_all_audio(
     turns: list[dict[str, str]],
 ) -> list[Path]:
+
     log("")
     log("=" * 60)
     log("PHASE 1/3: GENERATING ALL DIALOGUE AUDIO")
     log("=" * 60)
 
-    audio_files: list[Path] = []
+    audio_files = []
 
-    for index, turn in enumerate(turns):
-        speaker = turn["speaker"]
-
+    for index, turn in enumerate(turns, start=1):
         log(
-            f"[TTS {index + 1}/{len(turns)}] "
-            f"{speaker}: {turn['text'][:90]}"
+            f"[TTS {index}/{len(turns)}] "
+            f"{turn['speaker']}: {turn['text'][:90]}"
         )
 
-        audio_path = get_speech(
-            turn["text"],
-            speaker,
+        audio_files.append(
+            get_speech(
+                turn["text"],
+                turn["speaker"],
+            )
         )
-
-        audio_files.append(audio_path)
 
     log(
         f"[PHASE 1 COMPLETE] "
@@ -521,167 +544,68 @@ def generate_all_audio(
 
 
 # ============================================================
-# PHASE 2: GENERATE ALL LIP-SYNC VIDEOS
+# PHASE 2 — RHUBARB + TRACKED PNG MOUTH ANIMATION
 # ============================================================
 
 def lipsync_signature(
     speaker: str,
     audio_path: Path,
-    source_offset_frames: int = 0,
+    source_offset_frames: int,
+    dialog_text: str,
 ) -> str:
+
     source_video = (
         ROHAN_VIDEO
         if speaker == "rohan"
         else TARUN_VIDEO
     )
+
+    sprite_hashes = {}
+
+    for shape in MOUTH_SHAPES:
+        candidates = (
+            INPUT / f"{shape.lower()}_png.png",
+            INPUT / f"{shape.lower()}_png",
+            INPUT / f"{shape.lower()}.png",
+            INPUT / shape.lower(),
+        )
+
+        sprite = next(
+            path for path in candidates
+            if path.is_file()
+        )
+
+        sprite_hashes[shape] = file_sha256(sprite)
 
     return signature({
         "cache_version": CACHE_VERSION,
-        "kind": "wav2lip",
+        "kind": "rhubarb-png-mouth-composite",
         "audio_sha256": file_sha256(audio_path),
+        "dialog": " ".join(dialog_text.split()),
         "speaker": speaker,
-        "speaker_clip_sha256": file_sha256(source_video),
-        "checkpoint_sha256": file_sha256(WAV2LIP_CHECKPOINT),
-        "face_detector_sha256": file_sha256(WAV2LIP_FACE_MODEL),
-        "model": WAV2LIP_MODEL,
+        "source_sha256": file_sha256(source_video),
+        "rhubarb_sha256": file_sha256(RHUBARB_BIN),
+        "sprites": sprite_hashes,
+        "sprite_version": SPRITE_VERSION,
+        "tracker_version": TRACKER_VERSION,
         "fps": FPS,
-        "width": WIDTH,
-        "height": HEIGHT,
-        "pads": [0, 0, 0, 0],
-        "face_selection": FACE_SELECTION_VERSION,
-        "keyframe_interval": FACE_KEYFRAME_INTERVAL,
+        "width": 1280,
+        "height": 720,
         "source_offset_frames": int(source_offset_frames),
-        "nosmooth": True,
-        # Force regeneration: previous cache used a full-face rectangular paste.
-        "face_compositing": "feathered-mouth-region-v1",
-        "face_tracking": "temporally-stabilized-v1",
+        "speaker_side": (
+            "right" if speaker == "rohan" else "left"
+        ),
     })
-def make_lipsync(
-    speaker: str,
-    audio_path: Path,
-) -> Path:
-    """Legacy single-task helper. The active pipeline uses wav2lip_batch.py."""
-
-    source_video = (
-        ROHAN_VIDEO
-        if speaker == "rohan"
-        else TARUN_VIDEO
-    )
-
-    sig = lipsync_signature(
-        speaker,
-        audio_path,
-        0,
-    )
-
-    output_path = LIPSYNC_CACHE / f"{sig}.mp4"
-    expected = duration(audio_path)
-
-    if cache_hit(
-        output_path,
-        sig,
-        require_video=True,
-        require_audio=True,
-        expected_duration=expected,
-    ):
-        log(
-            f"[lipsync-cache] HIT speaker={speaker} "
-            f"key={sig[:12]}"
-        )
-        return output_path
-
-    log(
-        f"[lipsync-cache] MISS speaker={speaker}; "
-        "running legacy Wav2Lip helper"
-    )
-
-    LIPSYNC_CACHE.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    looped = TEMP / f"{speaker}_loop_{sig[:12]}.mp4"
-    temporary_output = (
-        LIPSYNC_CACHE / f"{sig}.building.mp4"
-    )
-
-    temporary_output.unlink(missing_ok=True)
-    looped.unlink(missing_ok=True)
-
-    run(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-stream_loop", "-1",
-            "-i", str(source_video),
-            "-t", f"{expected:.4f}",
-            "-an",
-            "-vf",
-            (
-                f"scale={WIDTH}:{HEIGHT}:"
-                "force_original_aspect_ratio=decrease,"
-                f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
-                f"fps={FPS},setsar=1"
-            ),
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            str(looped),
-        ],
-        f"Prepare {speaker} source clip",
-    )
-
-    try:
-        run(
-            [
-                sys.executable,
-                str(WAV2LIP_DIR / "inference.py"),
-                "--checkpoint_path",
-                str(WAV2LIP_CHECKPOINT),
-                "--face",
-                str(looped),
-                "--audio",
-                str(audio_path),
-                "--outfile",
-                str(temporary_output),
-                "--pads", "0", "0", "0", "0",
-                "--nosmooth",
-            ],
-            f"Wav2Lip {speaker}",
-        )
-
-        if not valid_media(
-            temporary_output,
-            require_video=True,
-            require_audio=True,
-            expected_duration=expected,
-        ):
-            raise RuntimeError(
-                "Wav2Lip output failed media/duration validation: "
-                f"{temporary_output}"
-            )
-
-        temporary_output.replace(output_path)
-        write_cache_metadata(output_path, sig)
-
-    finally:
-        looped.unlink(missing_ok=True)
-        temporary_output.unlink(missing_ok=True)
-
-    return output_path
 
 
 def generate_all_lipsync(
     turns: list[dict[str, str]],
     audio_files: list[Path],
 ) -> list[Path]:
+
     log("")
     log("=" * 60)
-    log("PHASE 2/3: GENERATING ALL LIP-SYNC VIDEOS")
-    log("ONE MODEL LOAD; INDEPENDENT SPEAKER SOURCE OFFSETS")
+    log("PHASE 2/3: RHUBARB + TRACKED PNG MOUTH ANIMATION")
     log("=" * 60)
 
     if len(turns) != len(audio_files):
@@ -689,8 +613,16 @@ def generate_all_lipsync(
             "Dialogue turn count does not match audio file count."
         )
 
-    lipsync_files: list[Path | None] = [None] * len(turns)
-    pending_tasks: list[dict[str, Any]] = []
+    LIPSYNC_CACHE.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    renderer = RhubarbLipSync(
+        ROOT,
+        INPUT,
+        TEMP,
+    )
 
     speaker_offsets = {
         "rohan": 0,
@@ -702,262 +634,161 @@ def generate_all_lipsync(
         "tarun": max(1, round(duration(TARUN_VIDEO) * FPS)),
     }
 
+    outputs: list[Path] = []
+    hits = 0
+
     for index, (turn, audio_path) in enumerate(
-        zip(turns, audio_files)
+        zip(turns, audio_files),
+        start=1,
     ):
         speaker = turn["speaker"]
 
         if speaker not in speaker_offsets:
             raise ValueError(
-                f"Unknown speaker in turn {index + 1}: {speaker}"
+                f"Unknown speaker in turn {index}: {speaker}"
             )
 
         expected = duration(audio_path)
-        source_frame_count = source_frame_counts[speaker]
 
-        source_offset_frames = (
-            speaker_offsets[speaker] % source_frame_count
+        offset = (
+            speaker_offsets[speaker]
+            % source_frame_counts[speaker]
         )
 
         sig = lipsync_signature(
             speaker,
             audio_path,
-            source_offset_frames,
+            offset,
+            turn["text"],
         )
 
-        output_path = LIPSYNC_CACHE / f"{sig}.mp4"
+        output = LIPSYNC_CACHE / f"{sig}.mp4"
 
         if cache_hit(
-            output_path,
+            output,
             sig,
             require_video=True,
             require_audio=True,
             expected_duration=expected,
         ):
             log(
-                f"[lipsync-cache] HIT {index + 1}/{len(turns)} "
-                f"speaker={speaker} "
-                f"offset={source_offset_frames / FPS:.2f}s "
-                f"key={sig[:12]}"
+                f"[lipsync-cache] HIT {index}/{len(turns)} "
+                f"{speaker} offset={offset / FPS:.2f}s"
             )
 
-            lipsync_files[index] = output_path
+            hits += 1
 
         else:
-            source_video = (
-                ROHAN_VIDEO
-                if speaker == "rohan"
-                else TARUN_VIDEO
+            log(
+                f"[Rhubarb {index}/{len(turns)}] "
+                f"{speaker} offset={offset / FPS:.2f}s"
             )
 
-            looped = TEMP / (
-                f"{speaker}_loop_{sig[:12]}.mp4"
-            )
-
-            building_output = (
+            building = (
                 LIPSYNC_CACHE / f"{sig}.building.mp4"
             )
 
-            looped.unlink(missing_ok=True)
-            building_output.unlink(missing_ok=True)
+            building.unlink(missing_ok=True)
 
-            pending_tasks.append({
-                "index": index,
-                "speaker": speaker,
-                "source_video": str(source_video),
-                "audio": str(audio_path),
-                "looped": str(looped),
-                "building_output": str(building_output),
-                "output": str(output_path),
-                "signature": sig,
-                "expected_duration": expected,
-                "source_offset_frames": source_offset_frames,
-            })
-
-        # Advance the active speaker even on a cache hit.
-        # The other speaker's source position remains unchanged.
-        speaker_offsets[speaker] += round(expected * FPS)
-
-    log(
-        f"[lipsync] Cache hits: "
-        f"{len(turns) - len(pending_tasks)}"
-    )
-
-    log(
-        f"[lipsync] Pending inference tasks: "
-        f"{len(pending_tasks)}"
-    )
-
-    if pending_tasks:
-        LIPSYNC_CACHE.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        manifest = TEMP / "lipsync_batch_tasks.json"
-
-        manifest.write_text(
-            json.dumps(
-                pending_tasks,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        helper = ROOT / "src" / "wav2lip_batch.py"
-
-        try:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(helper),
-                    "--manifest",
-                    str(manifest),
-                    "--checkpoint",
-                    str(WAV2LIP_CHECKPOINT),
-                ],
-                cwd=str(ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-
-            assert process.stdout is not None
-
-            for line in process.stdout:
-                print(line, end="", flush=True)
-
-            return_code = process.wait()
-
-            if return_code != 0:
-                raise RuntimeError(
-                    "Persistent Wav2Lip batch process failed "
-                    f"with exit code {return_code}."
-                )
-
-            for task in pending_tasks:
-                building_output = Path(
-                    task["building_output"]
-                )
-
-                output_path = Path(
-                    task["output"]
-                )
-
-                expected = float(
-                    task["expected_duration"]
+            try:
+                renderer.render(
+                    speaker=speaker,
+                    source_video=(
+                        ROHAN_VIDEO
+                        if speaker == "rohan"
+                        else TARUN_VIDEO
+                    ),
+                    audio_path=audio_path,
+                    output_path=building,
+                    source_offset_frames=offset,
+                    dialog_text=turn["text"],
+                    cache_key=sig,
                 )
 
                 if not valid_media(
-                    building_output,
+                    building,
                     require_video=True,
                     require_audio=True,
                     expected_duration=expected,
                 ):
                     raise RuntimeError(
-                        "Wav2Lip output failed validation: "
-                        f"{building_output}"
+                        f"Rhubarb lip-sync segment failed validation: {building}"
                     )
 
-                building_output.replace(output_path)
+                building.replace(output)
+                write_cache_metadata(output, sig)
 
-                write_cache_metadata(
-                    output_path,
-                    task["signature"],
-                )
+            finally:
+                building.unlink(missing_ok=True)
 
-                lipsync_files[int(task["index"])] = (
-                    output_path
-                )
+        outputs.append(output)
 
-        finally:
-            manifest.unlink(missing_ok=True)
+        # Only the active speaker's source position advances.
+        # This happens on cache hits and cache misses alike.
+        speaker_offsets[speaker] += round(expected * FPS)
 
-            for task in pending_tasks:
-                Path(task["looped"]).unlink(
-                    missing_ok=True
-                )
-
-                Path(task["building_output"]).unlink(
-                    missing_ok=True
-                )
-
-    if any(path is None for path in lipsync_files):
-        raise RuntimeError(
-            "One or more dialogue lip-sync outputs are missing."
-        )
-
-    completed = [
-        path
-        for path in lipsync_files
-        if path is not None
-    ]
-
-    if len(completed) != len(turns):
-        raise RuntimeError(
-            "Final lip-sync output count does not match dialogue count."
-        )
+    log(
+        f"[lipsync] Cache hits: {hits}; "
+        f"rendered: {len(turns) - hits}"
+    )
 
     log(
         f"[PHASE 2 COMPLETE] "
-        f"{len(completed)} lip-sync videos ready."
+        f"{len(outputs)} lip-sync videos ready."
     )
 
-    return completed
+    return outputs
 
 
 # ============================================================
-# ASSEMBLE ALL DIALOGUE
+# ASSEMBLY
 # ============================================================
 
 def assemble_video(clips: list[Path]) -> None:
-    """Join dialogue clips with frame-accurate hard cuts and continuous audio."""
-
     if not clips:
-        raise RuntimeError(
-            "No dialogue clips to assemble."
-        )
+        raise RuntimeError("No dialogue clips to assemble.")
 
     if len(clips) == 1:
         shutil.copy2(clips[0], FINAL)
         return
 
     inputs: list[str] = []
+    filters = []
 
-    for path in clips:
+    for index, path in enumerate(clips):
         inputs.extend([
             "-i",
             str(path),
         ])
 
-    filters = []
-
-    for index in range(len(clips)):
         filters.append(
             f"[{index}:v]"
             "settb=AVTB,setpts=PTS-STARTPTS"
             f"[v{index}]"
         )
+
         filters.append(
             f"[{index}:a]"
-            "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "aresample=44100,"
+            "aformat=sample_fmts=fltp:channel_layouts=stereo,"
             "asetpts=PTS-STARTPTS"
             f"[a{index}]"
         )
 
     video_inputs = "".join(
-        f"[v{index}]"
-        for index in range(len(clips))
+        f"[v{i}]"
+        for i in range(len(clips))
     )
+
     audio_inputs = "".join(
-        f"[a{index}]"
-        for index in range(len(clips))
+        f"[a{i}]"
+        for i in range(len(clips))
     )
 
     filters.append(
         f"{video_inputs}concat=n={len(clips)}:v=1:a=0[vout]"
     )
+
     filters.append(
         f"{audio_inputs}concat=n={len(clips)}:v=0:a=1[aout]"
     )
@@ -1030,7 +861,7 @@ def main() -> None:
             exist_ok=True,
         )
 
-    # Keep output directory limited to one final MP4.
+    # Keep output directory limited to the single final MP4.
     for old in OUTPUT.iterdir():
         if old == FINAL:
             continue
@@ -1049,7 +880,6 @@ def main() -> None:
         f"[script] {len(turns)} dialogue turns parsed"
     )
 
-    # Clear temporary render products, not reusable caches.
     if SEGMENTS.exists():
         shutil.rmtree(SEGMENTS)
 
@@ -1058,26 +888,26 @@ def main() -> None:
         exist_ok=True,
     )
 
-    # PHASE 1: All TTS first.
+    # Phase 1: generate all audio first.
     audio_files = generate_all_audio(turns)
 
-    # PHASE 2: All lip-sync second.
+    # Phase 2: generate all lip-sync videos second.
     lipsync_files = generate_all_lipsync(
         turns,
         audio_files,
     )
 
-    # Assemble dialogue in original script order.
-    log("")
-    log("[assembly] Combining all dialogue clips.")
+    log("\n[assembly] Combining all dialogue clips.")
 
     assemble_video(lipsync_files)
 
-    # PHASE 3: Apply the retained billboard and cinematic effects.
+    # Keep the existing billboard and cinematic post-processing stage.
     from visual_effects import render_visual_effects
 
-    log("")
-    log("[visual-effects] Applying billboard effects and cinematic grade.")
+    log(
+        "\n[visual-effects] "
+        "Applying billboard effects and cinematic grade."
+    )
 
     render_visual_effects(
         video_path=FINAL,
