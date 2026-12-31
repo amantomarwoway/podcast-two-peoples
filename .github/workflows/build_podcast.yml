@@ -1,4 +1,3 @@
-
 name: Build Rohan Tarun Podcast
 
 on:
@@ -30,14 +29,16 @@ jobs:
           python-version: "3.10"
           cache: pip
 
-      - name: Restore reusable podcast media cache
+      - name: Restore reusable podcast cache
         uses: actions/cache@v4
         with:
-          path: temp/cache
-          key: podcast-media-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            temp/cache
+            models/wav2lip.pth
+          key: podcast-wav2lip-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('requirements.txt') }}
           restore-keys: |
-            podcast-media-${{ runner.os }}-${{ github.ref_name }}-
-            podcast-media-${{ runner.os }}-
+            podcast-wav2lip-${{ runner.os }}-${{ github.ref_name }}-
+            podcast-wav2lip-${{ runner.os }}-
 
       - name: Install system packages
         run: |
@@ -46,165 +47,151 @@ jobs:
             ffmpeg \
             espeak-ng \
             libsndfile1 \
+            git \
+            wget \
             unzip
 
-      - name: Install PyTorch CPU stack
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
 
           python -m pip install \
-            torch==2.5.1+cpu \
-            torchaudio==2.5.1+cpu \
-            torchvision==0.20.1+cpu \
-            --index-url https://download.pytorch.org/whl/cpu
-
-      - name: Install project dependencies
-        run: |
-          python -m pip install \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             -r requirements.txt
 
-      - name: Keep OpenCV headless on the GitHub runner
-        run: |
-          # MediaPipe declares the GUI OpenCV wheel as a dependency.
-          # The pipeline is headless, so retain only the headless wheel.
-          python -m pip uninstall -y opencv-contrib-python opencv-python || true
-          python -m pip install --force-reinstall --no-deps opencv-python-headless==4.10.0.84
-
-      - name: Verify Python media and model dependencies
+      - name: Verify CPU inference dependencies
         run: |
           python - <<'PY'
           import cv2
-          import mediapipe as mp
+          import librosa
           import numpy as np
           import soundfile
           import torch
           import torchvision
           import transformers
-          from transformers import AlbertModel
 
-          print(f"PyTorch: {torch.__version__}")
-          print(f"Torchvision: {torchvision.__version__}")
-          print(f"Transformers: {transformers.__version__}")
-          print(f"OpenCV: {cv2.__version__}")
-          print(f"MediaPipe: {mp.__version__}")
-          print(f"NumPy: {np.__version__}")
+          print("Python media dependencies loaded.")
+          print("PyTorch:", torch.__version__)
+          print("Torchvision:", torchvision.__version__)
+          print("OpenCV:", cv2.__version__)
+          print("Librosa:", librosa.__version__)
+          print("NumPy:", np.__version__)
+          print("Transformers:", transformers.__version__)
 
           assert torch.__version__.startswith("2.5.1")
           assert torchvision.__version__.startswith("0.20.1")
-          assert transformers.__version__ == "4.56.2"
           assert cv2.__version__ == "4.10.0"
           assert np.__version__ == "1.26.4"
-          assert hasattr(mp, "solutions")
+          assert not torch.cuda.is_available()
 
-          boxes = torch.tensor([
-              [0., 0., 10., 10.],
-              [1., 1., 11., 11.],
-          ])
-
-          scores = torch.tensor([0.9, 0.8])
-
-          assert len(
-              torchvision.ops.nms(boxes, scores, 0.5)
-          ) >= 1
-
-          assert mp.solutions.face_mesh.FaceMesh
-          assert mp.solutions.hands.Hands
-
-          print("PyTorch, Transformers, OpenCV and MediaPipe checks passed.")
+          print("CPU dependency checks passed.")
           PY
 
-      # FIX: Keep Rhubarb's required res directory beside the executable.
-      - name: Download Rhubarb Lip Sync
+      - name: Download pinned Wav2Lip source
         run: |
           set -e
 
-          mkdir -p bin/rhubarb-extract
+          WAV2LIP_COMMIT="bac9a81e63ecc153202353372e5724b83d9e6322"
 
-          wget -q -L \
-            "https://github.com/DanielSWolf/rhubarb-lip-sync/releases/download/v1.14.0/Rhubarb-Lip-Sync-1.14.0-Linux.zip" \
-            -O /tmp/rhubarb-linux.zip
+          mkdir -p vendor
 
-          unzip -q /tmp/rhubarb-linux.zip -d bin/rhubarb-extract
+          wget -q \
+            "https://codeload.github.com/Rudrabha/Wav2Lip/zip/${WAV2LIP_COMMIT}" \
+            -O /tmp/wav2lip.zip
 
-          echo "Searching for Rhubarb executable..."
+          unzip -q /tmp/wav2lip.zip -d /tmp/wav2lip-source
 
-          RHUBARB_PATH=$(find bin/rhubarb-extract -type f -name rhubarb -print -quit)
-
-          if [ -z "$RHUBARB_PATH" ]; then
-            echo "::error::Rhubarb executable was not found in downloaded archive."
-            find bin/rhubarb-extract -maxdepth 4 -type f
-            exit 1
-          fi
-
-          echo "Found executable: $RHUBARB_PATH"
-
-          echo "Searching for required PocketSphinx dictionary..."
-
-          RHUBARB_DICT=$(find bin/rhubarb-extract \
-            -type f \
-            -path '*/res/sphinx/cmudict-en-us.dict' \
+          SOURCE_DIR=$(find /tmp/wav2lip-source \
+            -mindepth 1 \
+            -maxdepth 1 \
+            -type d \
             -print -quit)
 
-          if [ -z "$RHUBARB_DICT" ]; then
-            echo "::error::Rhubarb PocketSphinx dictionary is missing from the release archive."
-            find bin/rhubarb-extract -maxdepth 6 -type f
-            exit 1
+          test -n "$SOURCE_DIR"
+          test -s "$SOURCE_DIR/models/wav2lip.py"
+          test -s "$SOURCE_DIR/audio.py"
+          test -s "$SOURCE_DIR/hparams.py"
+
+          rm -rf vendor/Wav2Lip
+          mv "$SOURCE_DIR" vendor/Wav2Lip
+
+          echo "Pinned Wav2Lip source installed."
+          echo "Commit: $WAV2LIP_COMMIT"
+
+      - name: Download official Wav2Lip checkpoint
+        run: |
+          set -e
+
+          mkdir -p models
+
+          if [ ! -s models/wav2lip.pth ]; then
+            python -m pip install gdown==5.2.0
+
+            mkdir -p /tmp/wav2lip-checkpoints
+
+            gdown \
+              --folder \
+              "https://drive.google.com/drive/folders/153HLrqlBNxzZcHi17PEvP09kkAfzRshM" \
+              -O /tmp/wav2lip-checkpoints \
+              --remaining-ok
+
+            CHECKPOINT=$(find /tmp/wav2lip-checkpoints \
+              -type f \
+              -name "wav2lip.pth" \
+              -print -quit)
+
+            if [ -z "$CHECKPOINT" ]; then
+              echo "::error::Official wav2lip.pth checkpoint was not found."
+              find /tmp/wav2lip-checkpoints -maxdepth 3 -type f
+              exit 1
+            fi
+
+            cp "$CHECKPOINT" models/wav2lip.pth
           fi
 
-          echo "Found dictionary: $RHUBARB_DICT"
+          test -s models/wav2lip.pth
 
-          # Install executable at the expected path.
-          cp "$RHUBARB_PATH" bin/rhubarb
-          chmod +x bin/rhubarb
-
-          # Copy the complete Rhubarb resource directory.
-          # Rhubarb expects: bin/res/sphinx/cmudict-en-us.dict
-          RHUBARB_RES_DIR="${RHUBARB_DICT%/sphinx/cmudict-en-us.dict}"
-
-          rm -rf bin/res
-          cp -a "$RHUBARB_RES_DIR" bin/res
-
-          # Validate executable and PocketSphinx resources before pipeline starts.
-          test -x bin/rhubarb
-          test -s bin/res/sphinx/cmudict-en-us.dict
-
-          echo "Checking Rhubarb version..."
-          bin/rhubarb --version
-
-          echo "Checking Rhubarb resource installation..."
-          ls -lh bin/rhubarb
-          ls -lh bin/res/sphinx/cmudict-en-us.dict
-
-          echo "Rhubarb executable and PocketSphinx resources installed successfully."
-
-          # Safe to remove extracted archive only after copying all required files.
-          rm -rf bin/rhubarb-extract /tmp/rhubarb-linux.zip
+          echo "Wav2Lip checkpoint available:"
+          ls -lh models/wav2lip.pth
 
       - name: Validate podcast input files
         run: |
+          set -e
+
           test -s input/rohan_clip.mp4
           test -s input/tarun_clip.mp4
           test -s input/rohan_tarun_speech.txt
 
-          for shape in a b c d e f g h x; do
-            if [ -s "input/${shape}_png.png" ] || \
-               [ -s "input/${shape}_png" ] || \
-               [ -s "input/${shape}.png" ] || \
-               [ -s "input/${shape}" ]; then
-              echo "Found mouth shape ${shape}"
-            else
-              echo "Missing input/${shape}_png.png (or accepted extensionless variant)"
-              exit 1
-            fi
-          done
+          ffprobe -v error \
+            -select_streams v:0 \
+            -show_entries stream=width,height \
+            -of json input/rohan_clip.mp4
+
+          ffprobe -v error \
+            -select_streams v:0 \
+            -show_entries stream=width,height \
+            -of json input/tarun_clip.mp4
 
       - name: Compile and validate pipeline source
         run: |
           python -m py_compile \
             src/main.py \
-            src/vector_lipsync.py \
+            src/wav2lip_runner.py \
             src/visual_effects.py
+
+      - name: Verify Wav2Lip model imports
+        run: |
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("vendor/Wav2Lip").resolve()))
+
+          from models import Wav2Lip
+          from audio import melspectrogram
+
+          print("Wav2Lip model and audio modules imported successfully.")
+          PY
 
       - name: Run podcast pipeline
         env:
@@ -214,6 +201,8 @@ jobs:
 
       - name: Verify final video
         run: |
+          set -e
+
           test -s output/final_podcast.mp4
 
           ffprobe -v error \
