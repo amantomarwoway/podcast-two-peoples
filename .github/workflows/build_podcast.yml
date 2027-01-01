@@ -119,6 +119,49 @@ jobs:
           echo "Pinned Wav2Lip source installed."
           echo "Commit: $WAV2LIP_COMMIT"
 
+      - name: Patch Wav2Lip Librosa compatibility
+        run: |
+          set -e
+
+          python - <<'PY'
+          from pathlib import Path
+
+          audio_file = Path("vendor/Wav2Lip/audio.py")
+          source = audio_file.read_text(encoding="utf-8")
+
+          old = """return librosa.filters.mel(hp.sample_rate, hp.n_fft, n_mels=hp.num_mels,
+                                       fmin=hp.fmin, fmax=hp.fmax)"""
+
+          new = """return librosa.filters.mel(
+              sr=hp.sample_rate,
+              n_fft=hp.n_fft,
+              n_mels=hp.num_mels,
+              fmin=hp.fmin,
+              fmax=hp.fmax,
+          )"""
+
+          occurrences = source.count(old)
+
+          if occurrences != 1:
+              raise RuntimeError(
+                  "Expected exactly one original librosa.filters.mel "
+                  f"call, found {occurrences}. Refusing unsafe patch."
+              )
+
+          patched = source.replace(old, new, 1)
+
+          if "librosa.filters.mel(hp.sample_rate, hp.n_fft" in patched:
+              raise RuntimeError("Old positional mel call still exists.")
+
+          audio_file.write_text(patched, encoding="utf-8")
+
+          print("Wav2Lip Librosa compatibility patch applied.")
+          print("Patched:", audio_file)
+          PY
+
+          echo "Checking patched source:"
+          grep -A7 -B2 "def _build_mel_basis" vendor/Wav2Lip/audio.py
+
       - name: Download official Wav2Lip checkpoint
         run: |
           set -e
@@ -193,18 +236,46 @@ jobs:
             src/wav2lip_runner.py \
             src/visual_effects.py
 
-      - name: Verify Wav2Lip model imports
+      - name: Verify Wav2Lip model and mel generation
         run: |
           python - <<'PY'
           import sys
           from pathlib import Path
 
+          import numpy as np
+
           sys.path.insert(0, str(Path("vendor/Wav2Lip").resolve()))
 
           from models import Wav2Lip
           from audio import melspectrogram
+          from hparams import hparams as hp
 
-          print("Wav2Lip model and audio modules imported successfully.")
+          print("Wav2Lip model and audio modules imported.")
+
+          sample_count = int(hp.sample_rate)
+          time_axis = np.arange(sample_count, dtype=np.float32) / hp.sample_rate
+
+          waveform = (
+              0.1 * np.sin(2.0 * np.pi * 440.0 * time_axis)
+          ).astype(np.float32)
+
+          mel = melspectrogram(waveform)
+
+          assert mel.ndim == 2, (
+              f"Expected 2D mel spectrogram, got shape {mel.shape}"
+          )
+
+          assert mel.shape[0] == hp.num_mels, (
+              f"Expected {hp.num_mels} mel bins, got {mel.shape}"
+          )
+
+          assert mel.shape[1] > 0, "Mel spectrogram has no time frames."
+          assert np.isfinite(mel).all(), "Mel spectrogram contains NaN or Inf."
+
+          print("Mel generation test passed.")
+          print("Mel shape:", mel.shape)
+          print("Mel dtype:", mel.dtype)
+          print("Wav2Lip compatibility verification passed.")
           PY
 
       - name: Run podcast pipeline
