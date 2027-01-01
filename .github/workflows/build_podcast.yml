@@ -125,38 +125,52 @@ jobs:
 
           python - <<'PY'
           from pathlib import Path
+          import re
 
           audio_file = Path("vendor/Wav2Lip/audio.py")
           source = audio_file.read_text(encoding="utf-8")
 
-          old = """return librosa.filters.mel(hp.sample_rate, hp.n_fft, n_mels=hp.num_mels,
-                                       fmin=hp.fmin, fmax=hp.fmax)"""
+          pattern = re.compile(
+              r"librosa\.filters\.mel\("
+              r"\s*hp\.sample_rate\s*,"
+              r"\s*hp\.n_fft\s*,"
+              r"\s*n_mels=hp\.num_mels\s*,"
+              r"\s*fmin=hp\.fmin\s*,"
+              r"\s*fmax=hp\.fmax\s*"
+              r"\)"
+          )
 
-          new = """return librosa.filters.mel(
-              sr=hp.sample_rate,
-              n_fft=hp.n_fft,
-              n_mels=hp.num_mels,
-              fmin=hp.fmin,
-              fmax=hp.fmax,
-          )"""
+          matches = list(pattern.finditer(source))
 
-          occurrences = source.count(old)
-
-          if occurrences != 1:
+          if len(matches) != 1:
               raise RuntimeError(
-                  "Expected exactly one original librosa.filters.mel "
-                  f"call, found {occurrences}. Refusing unsafe patch."
+                  "Expected exactly one Wav2Lip mel call; "
+                  f"found {len(matches)}."
               )
 
-          patched = source.replace(old, new, 1)
+          replacement = (
+              "librosa.filters.mel("
+              "sr=hp.sample_rate, "
+              "n_fft=hp.n_fft, "
+              "n_mels=hp.num_mels, "
+              "fmin=hp.fmin, "
+              "fmax=hp.fmax)"
+          )
 
-          if "librosa.filters.mel(hp.sample_rate, hp.n_fft" in patched:
-              raise RuntimeError("Old positional mel call still exists.")
+          patched = pattern.sub(replacement, source, count=1)
+
+          if patched == source:
+              raise RuntimeError("Wav2Lip source was not modified.")
+
+          if pattern.search(patched):
+              raise RuntimeError("Old positional mel call remains.")
 
           audio_file.write_text(patched, encoding="utf-8")
 
-          print("Wav2Lip Librosa compatibility patch applied.")
-          print("Patched:", audio_file)
+          compile(patched, str(audio_file), "exec")
+
+          print("Librosa compatibility patch applied successfully.")
+          print("Patched file:", audio_file)
           PY
 
           echo "Checking patched source:"
