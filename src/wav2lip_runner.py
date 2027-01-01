@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 
-RUNNER_VERSION = "wav2lip-fixed-seat-stream-v2"
+RUNNER_VERSION = "wav2lip-torchscript-compatible-v3"
 
 FPS = 25
 MEL_STEP_SIZE = 16
@@ -74,29 +74,106 @@ class Wav2LipRunner:
             flush=True,
         )
 
-        checkpoint_data = torch.load(
-            str(self.checkpoint),
-            map_location=self.device,
-        )
+        # Official Wav2Lip downloads can be supplied as:
+        # 1. TorchScript archives (ScriptModule)
+        # 2. Standard PyTorch state dictionaries
+        #
+        # torch.load() may automatically return a ScriptModule
+        # for a TorchScript archive. Handle that directly.
+        checkpoint_data = None
+        standard_load_error = None
 
-        if isinstance(checkpoint_data, dict):
+        try:
+            checkpoint_data = torch.load(
+                str(self.checkpoint),
+                map_location=self.device,
+            )
+        except Exception as exc:
+            standard_load_error = exc
+            print(
+                "[wav2lip] Standard checkpoint loading failed; "
+                "trying TorchScript loader.",
+                flush=True,
+            )
+
+        if isinstance(checkpoint_data, torch.nn.Module):
+            self.model = checkpoint_data
+
+            print(
+                "[wav2lip] Detected TorchScript/model module checkpoint.",
+                flush=True,
+            )
+
+        elif isinstance(checkpoint_data, dict):
             state = checkpoint_data.get(
                 "state_dict",
                 checkpoint_data,
             )
-        else:
-            raise RuntimeError(
-                "Unsupported Wav2Lip checkpoint format."
+
+            if not isinstance(state, dict):
+                raise RuntimeError(
+                    "Checkpoint contains an invalid state_dict."
+                )
+
+            cleaned_state = {
+                key.replace("module.", ""): value
+                for key, value in state.items()
+            }
+
+            if not cleaned_state:
+                raise RuntimeError(
+                    "Wav2Lip checkpoint state_dict is empty."
+                )
+
+            self.model = Wav2Lip()
+
+            try:
+                self.model.load_state_dict(
+                    cleaned_state,
+                    strict=True,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    "Could not load the Wav2Lip state_dict: "
+                    f"{exc}"
+                ) from exc
+
+            print(
+                "[wav2lip] Loaded standard state-dict checkpoint.",
+                flush=True,
             )
 
-        cleaned_state = {
-            key.replace("module.", ""): value
-            for key, value in state.items()
-        }
+        else:
+            # Explicit TorchScript fallback for archives that
+            # torch.load() could not deserialize.
+            try:
+                self.model = torch.jit.load(
+                    str(self.checkpoint),
+                    map_location=self.device,
+                )
+            except Exception as script_error:
+                details = (
+                    f"torch.load error: {standard_load_error}; "
+                    f"torch.jit.load error: {script_error}"
+                )
 
-        self.model = Wav2Lip()
-        self.model.load_state_dict(cleaned_state)
-        self.model.to(self.device)
+                raise RuntimeError(
+                    "Unsupported Wav2Lip checkpoint format. "
+                    + details
+                ) from script_error
+
+            if not isinstance(self.model, torch.nn.Module):
+                raise RuntimeError(
+                    "TorchScript checkpoint did not return "
+                    "a valid PyTorch model."
+                )
+
+            print(
+                "[wav2lip] Loaded checkpoint using TorchScript loader.",
+                flush=True,
+            )
+
+        self.model = self.model.to(self.device)
         self.model.eval()
 
         self.temp_dir.mkdir(
@@ -393,6 +470,21 @@ class Wav2LipRunner:
             prediction = self.model(
                 mel_tensor,
                 image_tensor,
+            )
+
+        if isinstance(prediction, (tuple, list)):
+            prediction = prediction[0]
+
+        if not isinstance(prediction, torch.Tensor):
+            raise RuntimeError(
+                "Wav2Lip model returned an unsupported "
+                f"prediction type: {type(prediction).__name__}"
+            )
+
+        if prediction.ndim != 4:
+            raise RuntimeError(
+                "Unexpected Wav2Lip prediction shape: "
+                f"{tuple(prediction.shape)}"
             )
 
         result = (
