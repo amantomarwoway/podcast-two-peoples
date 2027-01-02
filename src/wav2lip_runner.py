@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 
-RUNNER_VERSION = "wav2lip-mouth-region-v6"
+RUNNER_VERSION = "wav2lip-mouth-region-v7"
 
 FPS = 25
 MEL_STEP_SIZE = 16
@@ -24,34 +24,32 @@ MAX_DECODE_RECOVERY_ATTEMPTS = 2
 OUTPUT_WIDTH = 1280
 OUTPUT_HEIGHT = 720
 
-# Face crop coordinates are normalized to source-frame dimensions.
-# Mouth target coordinates are normalized to output-frame dimensions.
-#
 # Tarun = LEFT (blue hoodie)
 # Rohan = RIGHT (yellow hoodie)
 #
-# Mouth targets are based on the green-marked positions supplied
-# by the user. They are intentionally narrow and independent.
+# Mouth coordinates are normalized to the 1280x720 output frame.
+# Target is directly below the nose, at the characters' actual mouths.
+
 FACE_PROFILES = {
     "tarun": {
-        "center_x": 0.24,
-        "center_y": 0.34,
-        "side_h": 0.56,
-        "mouth_box": (0.204, 0.470, 0.258, 0.501),
+        "center_x": 0.285,
+        "center_y": 0.41,
+        "side_h": 0.52,
+        "mouth_box": (0.316, 0.542, 0.362, 0.567),
     },
     "rohan": {
-        "center_x": 0.53,
-        "center_y": 0.34,
-        "side_h": 0.56,
-        "mouth_box": (0.508, 0.478, 0.562, 0.501),
+        "center_x": 0.685,
+        "center_y": 0.41,
+        "side_h": 0.52,
+        "mouth_box": (0.588, 0.542, 0.630, 0.567),
     },
 }
 
-# Mouth patch extraction area inside the 96x96 Wav2Lip prediction.
-# This excludes the eyes, forehead and most of the nose.
+# Mouth extraction inside Wav2Lip's 96x96 generated face.
+# This is an initial extraction window; validate against the
+# actual source faces before treating it as pixel-perfect.
 PREDICTED_MOUTH_BOX = (0.20, 0.60, 0.80, 0.96)
 
-# Feathering is deliberately small. It softens only the patch boundary.
 MOUTH_FEATHER_FRACTION = 0.055
 
 
@@ -128,16 +126,10 @@ class Wav2LipRunner:
 
             self.model = Wav2Lip()
 
-            try:
-                self.model.load_state_dict(
-                    cleaned_state,
-                    strict=True,
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    "Could not load the Wav2Lip state_dict: "
-                    f"{exc}"
-                ) from exc
+            self.model.load_state_dict(
+                cleaned_state,
+                strict=True,
+            )
 
             print(
                 "[wav2lip] Loaded standard state-dict checkpoint.",
@@ -157,19 +149,15 @@ class Wav2LipRunner:
                     f"torch.jit.load error: {script_error}"
                 ) from script_error
 
-            if not isinstance(self.model, torch.nn.Module):
-                raise RuntimeError(
-                    "TorchScript checkpoint did not return "
-                    "a valid PyTorch model."
-                )
+        if not isinstance(self.model, torch.nn.Module):
+            raise RuntimeError(
+                "Loaded checkpoint is not a valid PyTorch model."
+            )
 
         self.model = self.model.to(self.device)
         self.model.eval()
 
-        self.temp_dir.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
 
         print("[wav2lip] Model loaded successfully.", flush=True)
 
@@ -216,10 +204,7 @@ class Wav2LipRunner:
                     mel.shape[1] - MEL_STEP_SIZE,
                 )
 
-                chunk = mel[
-                    :,
-                    start:start + MEL_STEP_SIZE,
-                ]
+                chunk = mel[:, start:start + MEL_STEP_SIZE]
 
                 if chunk.shape[1] < MEL_STEP_SIZE:
                     padded = np.zeros(
@@ -266,12 +251,7 @@ class Wav2LipRunner:
             min(height - side, center_y - side // 2),
         )
 
-        return (
-            x1,
-            y1,
-            x1 + side,
-            y1 + side,
-        )
+        return x1, y1, x1 + side, y1 + side
 
     @staticmethod
     def _prepare_face(
@@ -296,28 +276,28 @@ class Wav2LipRunner:
     def _extract_mouth_patch(
         prediction: np.ndarray,
     ) -> np.ndarray:
-        """
-        Extract only the lower-face/mouth portion of the
-        generated 96x96 Wav2Lip prediction.
-        """
         if (
             prediction.ndim != 3
             or prediction.shape[0] != IMG_SIZE
             or prediction.shape[1] != IMG_SIZE
         ):
             raise RuntimeError(
-                "Unexpected Wav2Lip prediction image shape: "
+                "Unexpected Wav2Lip prediction shape: "
                 f"{prediction.shape}"
             )
 
         height, width = prediction.shape[:2]
-
         left, top, right, bottom = PREDICTED_MOUTH_BOX
 
-        x1 = max(0, min(width - 1, int(width * left)))
-        y1 = max(0, min(height - 1, int(height * top)))
-        x2 = max(x1 + 1, min(width, int(width * right)))
-        y2 = max(y1 + 1, min(height, int(height * bottom)))
+        x1 = int(width * left)
+        y1 = int(height * top)
+        x2 = int(width * right)
+        y2 = int(height * bottom)
+
+        x1 = max(0, min(width - 1, x1))
+        y1 = max(0, min(height - 1, y1))
+        x2 = max(x1 + 1, min(width, x2))
+        y2 = max(y1 + 1, min(height, y2))
 
         patch = prediction[y1:y2, x1:x2]
 
@@ -333,12 +313,11 @@ class Wav2LipRunner:
         frame: np.ndarray,
         speaker: str,
     ) -> tuple[int, int, int, int]:
-        """
-        Convert the speaker's normalized mouth target rectangle
-        into coordinates for the current frame dimensions.
-        """
         height, width = frame.shape[:2]
-        left, top, right, bottom = FACE_PROFILES[speaker]["mouth_box"]
+
+        left, top, right, bottom = (
+            FACE_PROFILES[speaker]["mouth_box"]
+        )
 
         x1 = int(round(left * width))
         y1 = int(round(top * height))
@@ -359,51 +338,79 @@ class Wav2LipRunner:
         speaker: str,
     ) -> np.ndarray:
         """
-        Composite only the generated mouth patch into the
-        speaker's marked mouth position.
+        Place the generated mouth below the nose.
 
-        The original frame remains unchanged outside this
-        small target region.
+        Preserve the extracted patch's aspect ratio. Do not stretch
+        it to fill the target rectangle. Composite only the mouth
+        patch and its small feathered boundary.
         """
         patch = Wav2LipRunner._extract_mouth_patch(
             prediction
         )
 
-        x1, y1, x2, y2 = Wav2LipRunner._mouth_target_box(
-            frame,
-            speaker,
+        x1, y1, x2, y2 = (
+            Wav2LipRunner._mouth_target_box(
+                frame,
+                speaker,
+            )
         )
 
         target_width = x2 - x1
         target_height = y2 - y1
 
-        generated = cv2.resize(
+        patch_height, patch_width = patch.shape[:2]
+
+        # Fit the patch inside the target box without distortion.
+        scale = min(
+            target_width / float(patch_width),
+            target_height / float(patch_height),
+        )
+
+        resized_width = max(
+            1,
+            int(round(patch_width * scale)),
+        )
+
+        resized_height = max(
+            1,
+            int(round(patch_height * scale)),
+        )
+
+        resized = cv2.resize(
             patch,
-            (target_width, target_height),
+            (resized_width, resized_height),
             interpolation=cv2.INTER_CUBIC,
         ).astype(np.float32)
 
+        # Centre the proportionally resized mouth inside the target.
+        offset_x = (target_width - resized_width) // 2
+        offset_y = (target_height - resized_height) // 2
+
+        px1 = x1 + offset_x
+        py1 = y1 + offset_y
+        px2 = px1 + resized_width
+        py2 = py1 + resized_height
+
         original = frame[
-            y1:y2,
-            x1:x2,
+            py1:py2,
+            px1:px2,
         ].astype(np.float32)
 
-        # Elliptical mask keeps compositing near the mouth.
-        # Feathering is limited to a small number of pixels.
+        # Compact ellipse: feather only the immediate mouth edge.
         mask = np.zeros(
-            (target_height, target_width),
+            (resized_height, resized_width),
             dtype=np.float32,
         )
 
         cv2.ellipse(
             mask,
             (
-                target_width // 2,
-                target_height // 2,
+                resized_width // 2,
+                resized_height // 2,
             ),
             (
-                max(1, int(target_width * 0.48)),
-                max(1, int(target_height * 0.46)),
+                max(1, int(resized_width * 0.47)),
+                max(1, int(resized_height * 0.43)),
             ),
             0,
             0,
@@ -414,11 +421,11 @@ class Wav2LipRunner:
 
         feather_x = max(
             3,
-            int(target_width * MOUTH_FEATHER_FRACTION) | 1,
+            int(resized_width * MOUTH_FEATHER_FRACTION) | 1,
         )
         feather_y = max(
             3,
-            int(target_height * MOUTH_FEATHER_FRACTION) | 1,
+            int(resized_height * MOUTH_FEATHER_FRACTION) | 1,
         )
 
         mask = cv2.GaussianBlur(
@@ -434,11 +441,11 @@ class Wav2LipRunner:
         )[..., None]
 
         blended = (
-            generated * mask
+            resized * mask
             + original * (1.0 - mask)
         )
 
-        frame[y1:y2, x1:x2] = np.clip(
+        frame[py1:py2, px1:px2] = np.clip(
             blended,
             0,
             255,
@@ -585,8 +592,7 @@ class Wav2LipRunner:
         if source_count < 2 or source_fps <= 0:
             capture.release()
             raise RuntimeError(
-                f"Source video has invalid frame metadata: "
-                f"{source_video}"
+                f"Invalid source video metadata: {source_video}"
             )
 
         source_duration = source_count / source_fps
@@ -680,13 +686,13 @@ class Wav2LipRunner:
                 )
 
             completed_frames += batch_size
-            batch_elapsed = time.monotonic() - batch_started
+
+            elapsed = time.monotonic() - batch_started
 
             print(
                 f"[wav2lip] Batch {batch_number} complete | "
                 f"frames={completed_frames}/{total_frames} | "
-                f"batch_size={batch_size} | "
-                f"inference+write={batch_elapsed:.2f}s",
+                f"inference+write={elapsed:.2f}s",
                 flush=True,
             )
 
@@ -742,15 +748,13 @@ class Wav2LipRunner:
                                     "recovery attempts. "
                                     f"speaker={speaker}, "
                                     f"target_frame={target_source_index}, "
-                                    f"output_frame={frame_index}, "
-                                    f"source={source_video}"
+                                    f"output_frame={frame_index}"
                                 )
 
                             print(
                                 "[wav2lip] Decode recovery "
                                 f"{decode_attempts}/"
-                                f"{MAX_DECODE_RECOVERY_ATTEMPTS} | "
-                                f"source_frame={target_source_index}",
+                                f"{MAX_DECODE_RECOVERY_ATTEMPTS}",
                                 flush=True,
                             )
 
@@ -774,8 +778,7 @@ class Wav2LipRunner:
                 if frame is None:
                     raise RuntimeError(
                         "Could not decode source frame "
-                        f"{target_source_index} for {speaker} "
-                        f"at output frame {frame_index}."
+                        f"{target_source_index} for {speaker}."
                     )
 
                 face_box = self._crop_box(
