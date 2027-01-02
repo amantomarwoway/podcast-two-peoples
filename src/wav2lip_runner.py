@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 
-RUNNER_VERSION = "wav2lip-torchscript-compatible-v5"
+RUNNER_VERSION = "wav2lip-mouth-region-v6"
 
 FPS = 25
 MEL_STEP_SIZE = 16
@@ -24,24 +24,35 @@ MAX_DECODE_RECOVERY_ATTEMPTS = 2
 OUTPUT_WIDTH = 1280
 OUTPUT_HEIGHT = 720
 
+# Face crop coordinates are normalized to source-frame dimensions.
+# Mouth target coordinates are normalized to output-frame dimensions.
+#
 # Tarun = LEFT (blue hoodie)
 # Rohan = RIGHT (yellow hoodie)
 #
-# Coordinates are normalized against the original source frame.
-# The larger crop keeps the complete face visible while moving
-# the eye line above Wav2Lip's lower-half masked region.
+# Mouth targets are based on the green-marked positions supplied
+# by the user. They are intentionally narrow and independent.
 FACE_PROFILES = {
     "tarun": {
-        "center_x": 0.25,
-        "center_y": 0.48,
-        "side_h": 0.60,
+        "center_x": 0.24,
+        "center_y": 0.34,
+        "side_h": 0.56,
+        "mouth_box": (0.204, 0.470, 0.258, 0.501),
     },
     "rohan": {
-        "center_x": 0.72,
-        "center_y": 0.48,
-        "side_h": 0.60,
+        "center_x": 0.53,
+        "center_y": 0.34,
+        "side_h": 0.56,
+        "mouth_box": (0.508, 0.478, 0.562, 0.501),
     },
 }
+
+# Mouth patch extraction area inside the 96x96 Wav2Lip prediction.
+# This excludes the eyes, forehead and most of the nose.
+PREDICTED_MOUTH_BOX = (0.20, 0.60, 0.80, 0.96)
+
+# Feathering is deliberately small. It softens only the patch boundary.
+MOUTH_FEATHER_FRACTION = 0.055
 
 
 class Wav2LipRunner:
@@ -282,27 +293,93 @@ class Wav2LipRunner:
         )
 
     @staticmethod
-    def _blend_face(
-        frame: np.ndarray,
+    def _extract_mouth_patch(
         prediction: np.ndarray,
-        box: tuple[int, int, int, int],
     ) -> np.ndarray:
         """
-        Blend the generated lower-face region only.
-
-        The previous broad ellipse blended almost the entire
-        generated face, including the eye and glasses region.
-        This mask confines compositing to the mouth, lower cheeks
-        and chin, with a feathered upper boundary.
+        Extract only the lower-face/mouth portion of the
+        generated 96x96 Wav2Lip prediction.
         """
-        x1, y1, x2, y2 = box
+        if (
+            prediction.ndim != 3
+            or prediction.shape[0] != IMG_SIZE
+            or prediction.shape[1] != IMG_SIZE
+        ):
+            raise RuntimeError(
+                "Unexpected Wav2Lip prediction image shape: "
+                f"{prediction.shape}"
+            )
 
-        width = x2 - x1
-        height = y2 - y1
+        height, width = prediction.shape[:2]
+
+        left, top, right, bottom = PREDICTED_MOUTH_BOX
+
+        x1 = max(0, min(width - 1, int(width * left)))
+        y1 = max(0, min(height - 1, int(height * top)))
+        x2 = max(x1 + 1, min(width, int(width * right)))
+        y2 = max(y1 + 1, min(height, int(height * bottom)))
+
+        patch = prediction[y1:y2, x1:x2]
+
+        if patch.size == 0:
+            raise RuntimeError(
+                "Wav2Lip generated an empty mouth patch."
+            )
+
+        return patch
+
+    @staticmethod
+    def _mouth_target_box(
+        frame: np.ndarray,
+        speaker: str,
+    ) -> tuple[int, int, int, int]:
+        """
+        Convert the speaker's normalized mouth target rectangle
+        into coordinates for the current frame dimensions.
+        """
+        height, width = frame.shape[:2]
+        left, top, right, bottom = FACE_PROFILES[speaker]["mouth_box"]
+
+        x1 = int(round(left * width))
+        y1 = int(round(top * height))
+        x2 = int(round(right * width))
+        y2 = int(round(bottom * height))
+
+        x1 = max(0, min(width - 1, x1))
+        y1 = max(0, min(height - 1, y1))
+        x2 = max(x1 + 1, min(width, x2))
+        y2 = max(y1 + 1, min(height, y2))
+
+        return x1, y1, x2, y2
+
+    @staticmethod
+    def _blend_mouth(
+        frame: np.ndarray,
+        prediction: np.ndarray,
+        speaker: str,
+    ) -> np.ndarray:
+        """
+        Composite only the generated mouth patch into the
+        speaker's marked mouth position.
+
+        The original frame remains unchanged outside this
+        small target region.
+        """
+        patch = Wav2LipRunner._extract_mouth_patch(
+            prediction
+        )
+
+        x1, y1, x2, y2 = Wav2LipRunner._mouth_target_box(
+            frame,
+            speaker,
+        )
+
+        target_width = x2 - x1
+        target_height = y2 - y1
 
         generated = cv2.resize(
-            prediction,
-            (width, height),
+            patch,
+            (target_width, target_height),
             interpolation=cv2.INTER_CUBIC,
         ).astype(np.float32)
 
@@ -311,19 +388,22 @@ class Wav2LipRunner:
             x1:x2,
         ].astype(np.float32)
 
-        # Ellipse covers the lower face only.
-        # Its top edge starts below the eye line.
+        # Elliptical mask keeps compositing near the mouth.
+        # Feathering is limited to a small number of pixels.
         mask = np.zeros(
-            (height, width),
+            (target_height, target_width),
             dtype=np.float32,
         )
 
         cv2.ellipse(
             mask,
-            (width // 2, int(height * 0.76)),
             (
-                max(1, int(width * 0.42)),
-                max(1, int(height * 0.24)),
+                target_width // 2,
+                target_height // 2,
+            ),
+            (
+                max(1, int(target_width * 0.48)),
+                max(1, int(target_height * 0.46)),
             ),
             0,
             0,
@@ -332,14 +412,18 @@ class Wav2LipRunner:
             -1,
         )
 
-        blur_size = max(
-            9,
-            (min(width, height) // 16) | 1,
+        feather_x = max(
+            3,
+            int(target_width * MOUTH_FEATHER_FRACTION) | 1,
+        )
+        feather_y = max(
+            3,
+            int(target_height * MOUTH_FEATHER_FRACTION) | 1,
         )
 
         mask = cv2.GaussianBlur(
             mask,
-            (blur_size, blur_size),
+            (feather_x, feather_y),
             0,
         )
 
@@ -473,7 +557,7 @@ class Wav2LipRunner:
 
         print(
             f"[wav2lip] Starting render: {speaker} | "
-            f"{source_video.name}",
+            f"{source_video.name} | version={RUNNER_VERSION}",
             flush=True,
         )
 
@@ -551,7 +635,6 @@ class Wav2LipRunner:
         batch_faces = []
         batch_mels = []
         batch_frames = []
-        batch_boxes = []
 
         render_started = time.monotonic()
         last_progress_time = render_started
@@ -582,15 +665,14 @@ class Wav2LipRunner:
                     f"received={len(predictions)}"
                 )
 
-            for original_frame, prediction, face_box in zip(
+            for original_frame, prediction in zip(
                 batch_frames,
                 predictions,
-                batch_boxes,
             ):
-                rendered = self._blend_face(
+                rendered = self._blend_mouth(
                     original_frame,
                     prediction,
-                    face_box,
+                    speaker,
                 )
 
                 writer.write(
@@ -611,7 +693,6 @@ class Wav2LipRunner:
             batch_faces.clear()
             batch_mels.clear()
             batch_frames.clear()
-            batch_boxes.clear()
 
             last_progress_time = time.monotonic()
 
@@ -697,13 +778,19 @@ class Wav2LipRunner:
                         f"at output frame {frame_index}."
                     )
 
-                box = self._crop_box(frame, speaker)
-                face = self._prepare_face(frame, box)
+                face_box = self._crop_box(
+                    frame,
+                    speaker,
+                )
+
+                face = self._prepare_face(
+                    frame,
+                    face_box,
+                )
 
                 batch_faces.append(face)
                 batch_mels.append(mel_chunk)
                 batch_frames.append(frame)
-                batch_boxes.append(box)
 
                 if len(batch_faces) >= BATCH_SIZE:
                     flush_batch()
