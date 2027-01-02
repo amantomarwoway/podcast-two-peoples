@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import subprocess
@@ -11,7 +12,7 @@ import numpy as np
 import torch
 
 
-RUNNER_VERSION = "wav2lip-torchscript-compatible-v4"
+RUNNER_VERSION = "wav2lip-torchscript-compatible-v5"
 
 FPS = 25
 MEL_STEP_SIZE = 16
@@ -25,16 +26,20 @@ OUTPUT_HEIGHT = 720
 
 # Tarun = LEFT (blue hoodie)
 # Rohan = RIGHT (yellow hoodie)
+#
+# Coordinates are normalized against the original source frame.
+# The larger crop keeps the complete face visible while moving
+# the eye line above Wav2Lip's lower-half masked region.
 FACE_PROFILES = {
     "tarun": {
-        "center_x": 0.285,
-        "center_y": 0.385,
-        "side_h": 0.48,
+        "center_x": 0.25,
+        "center_y": 0.48,
+        "side_h": 0.60,
     },
     "rohan": {
-        "center_x": 0.685,
-        "center_y": 0.385,
-        "side_h": 0.48,
+        "center_x": 0.72,
+        "center_y": 0.48,
+        "side_h": 0.60,
     },
 }
 
@@ -88,10 +93,6 @@ class Wav2LipRunner:
 
         if isinstance(checkpoint_data, torch.nn.Module):
             self.model = checkpoint_data
-            print(
-                "[wav2lip] Detected TorchScript/model module checkpoint.",
-                flush=True,
-            )
 
         elif isinstance(checkpoint_data, dict):
             state = checkpoint_data.get(
@@ -139,13 +140,10 @@ class Wav2LipRunner:
                     map_location=self.device,
                 )
             except Exception as script_error:
-                details = (
-                    f"torch.load error: {standard_load_error}; "
-                    f"torch.jit.load error: {script_error}"
-                )
                 raise RuntimeError(
                     "Unsupported Wav2Lip checkpoint format. "
-                    + details
+                    f"torch.load error: {standard_load_error}; "
+                    f"torch.jit.load error: {script_error}"
                 ) from script_error
 
             if not isinstance(self.model, torch.nn.Module):
@@ -153,11 +151,6 @@ class Wav2LipRunner:
                     "TorchScript checkpoint did not return "
                     "a valid PyTorch model."
                 )
-
-            print(
-                "[wav2lip] Loaded checkpoint using TorchScript loader.",
-                flush=True,
-            )
 
         self.model = self.model.to(self.device)
         self.model.eval()
@@ -167,10 +160,7 @@ class Wav2LipRunner:
             exist_ok=True,
         )
 
-        print(
-            "[wav2lip] Model loaded successfully.",
-            flush=True,
-        )
+        print("[wav2lip] Model loaded successfully.", flush=True)
 
     @staticmethod
     def _make_mel_chunks(
@@ -202,11 +192,11 @@ class Wav2LipRunner:
             )
 
         chunks = []
-        mel_index_multiplier = 80.0 / FPS
+        multiplier = 80.0 / FPS
         index = 0
 
         while True:
-            start = int(index * mel_index_multiplier)
+            start = int(index * multiplier)
             end = start + MEL_STEP_SIZE
 
             if end > mel.shape[1]:
@@ -297,6 +287,14 @@ class Wav2LipRunner:
         prediction: np.ndarray,
         box: tuple[int, int, int, int],
     ) -> np.ndarray:
+        """
+        Blend the generated lower-face region only.
+
+        The previous broad ellipse blended almost the entire
+        generated face, including the eye and glasses region.
+        This mask confines compositing to the mouth, lower cheeks
+        and chin, with a feathered upper boundary.
+        """
         x1, y1, x2, y2 = box
 
         width = x2 - x1
@@ -306,8 +304,15 @@ class Wav2LipRunner:
             prediction,
             (width, height),
             interpolation=cv2.INTER_CUBIC,
-        )
+        ).astype(np.float32)
 
+        original = frame[
+            y1:y2,
+            x1:x2,
+        ].astype(np.float32)
+
+        # Ellipse covers the lower face only.
+        # Its top edge starts below the eye line.
         mask = np.zeros(
             (height, width),
             dtype=np.float32,
@@ -315,10 +320,10 @@ class Wav2LipRunner:
 
         cv2.ellipse(
             mask,
-            (width // 2, height // 2),
+            (width // 2, int(height * 0.76)),
             (
-                max(1, int(width * 0.47)),
-                max(1, int(height * 0.48)),
+                max(1, int(width * 0.42)),
+                max(1, int(height * 0.24)),
             ),
             0,
             0,
@@ -329,7 +334,7 @@ class Wav2LipRunner:
 
         blur_size = max(
             9,
-            (min(width, height) // 12) | 1,
+            (min(width, height) // 16) | 1,
         )
 
         mask = cv2.GaussianBlur(
@@ -343,13 +348,6 @@ class Wav2LipRunner:
             0.0,
             1.0,
         )[..., None]
-
-        original = frame[
-            y1:y2,
-            x1:x2,
-        ].astype(np.float32)
-
-        generated = generated.astype(np.float32)
 
         blended = (
             generated * mask
@@ -423,8 +421,8 @@ class Wav2LipRunner:
 
         if not isinstance(prediction, torch.Tensor):
             raise RuntimeError(
-                "Wav2Lip model returned an unsupported "
-                f"prediction type: {type(prediction).__name__}"
+                "Wav2Lip model returned unsupported prediction "
+                f"type: {type(prediction).__name__}"
             )
 
         if prediction.ndim != 4:
@@ -584,11 +582,7 @@ class Wav2LipRunner:
                     f"received={len(predictions)}"
                 )
 
-            for (
-                original_frame,
-                prediction,
-                face_box,
-            ) in zip(
+            for original_frame, prediction, face_box in zip(
                 batch_frames,
                 predictions,
                 batch_boxes,
@@ -671,8 +665,6 @@ class Wav2LipRunner:
                                     f"source={source_video}"
                                 )
 
-                            # Seek directly to the required frame.
-                            # Never restart at frame zero indefinitely.
                             print(
                                 "[wav2lip] Decode recovery "
                                 f"{decode_attempts}/"
@@ -733,8 +725,6 @@ class Wav2LipRunner:
                         flush=True,
                     )
 
-                # If no batch has completed for a while, report
-                # that frame preparation is still progressing.
                 now = time.monotonic()
 
                 if now - last_progress_time >= 60:
